@@ -175,6 +175,9 @@ const { moved } = await cloud.threads.claim({ refresh_token }); // after sign-in
 
 // Messages (parent_id and format are required on create; update touches content only)
 const { messages, has_more, next_cursor } = await cloud.threads.messages.list(threadId, { format: "ai-sdk/v6", limit: 50, after: cursor });
+for await (const page of cloud.threads.messages.listPages(threadId, "ai-sdk/v6")) {
+  for (const message of page.messages) console.log(message.id);
+}
 const { message_id } = await cloud.threads.messages.create(threadId, { parent_id, format, content });
 await cloud.threads.messages.update(threadId, messageId, { content });
 await cloud.threads.messages.delete(threadId, messageIds); // 1 to 200 ids; 404 when none matched
