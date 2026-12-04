@@ -63,6 +63,11 @@ const { messages, has_more, next_cursor } = await cloud.threads.messages.list(th
   after: cursor, // optional: the previous page's next_cursor
 });
 
+for await (const page of cloud.threads.messages.listPages(threadId, "ai-sdk/v6")) {
+  // format is optional; omit it to read every format
+  for (const message of page.messages) console.log(message.id);
+}
+
 const { message_id } = await cloud.threads.messages.create(threadId, {
   parent_id: null, // or the parent message's id, for branching; required (pass null explicitly)
   format: "ai-sdk/v6", // required
@@ -80,7 +85,7 @@ const { feedback_id, type } = await cloud.threads.messages.feedback(threadId, me
 });
 ```
 
-`list` accepts `{ format?, limit?, after? }`. A page can end before `limit`, so keep fetching while `has_more` is true and pass `next_cursor` as `after`; servers that predate paging leave both fields out. `CloudMessage` fields: `id`, `parent_id` (`string | null`), `height`, `format`, `content`, `created_at`, `updated_at`, `external_id` (`string | null`).
+`list` accepts `{ format?, limit?, after? }`. A page can end before `limit`, so keep fetching while `has_more` is true and pass `next_cursor` as `after`; servers that predate paging leave both fields out. `listPages(threadId, format?)` does that loop for you: it yields one page at a time in server order, each `{ messages, has_more?, next_cursor?, run?, readAt }`, where `messages` holds only messages that no earlier page returned and `readAt` is when the client received the page (milliseconds since the Unix epoch). `CloudMessage` fields: `id`, `parent_id` (`string | null`), `height`, `format`, `content`, `created_at`, `updated_at`, `external_id` (`string | null`).
 
 ## Message format
 
