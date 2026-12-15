@@ -8,6 +8,13 @@ Agent skills for building AI chat interfaces with [assistant-ui](https://assista
 npx skills add assistant-ui/skills
 ```
 
+### Codex CLI
+
+```bash
+codex plugin marketplace add assistant-ui/skills
+codex plugin add assistant-ui@assistant-ui-skills
+```
+
 ## Available Skills
 
 | Skill | Description |
@@ -35,6 +42,8 @@ npx skills add assistant-ui/skills
 After installation, type `/` followed by the skill name in Claude Code, for example `/setup` to scaffold a project or `/elements` to add a styled component.
 
 ## Maintaining
+
+Run `node scripts/check-codex-plugin.mjs` with the Codex CLI on your PATH to verify that Codex discovers every local skill under the `assistant-ui:` namespace. The check reads the local marketplace without installing the plugin.
 
 The skills are checked against a built assistant-ui checkout: every `import { ... } from "<package>"` in a code block must be a real export, relative links must resolve, and retired conventions are rejected.
 
