@@ -8,6 +8,12 @@ Agent skills for building AI chat interfaces with [assistant-ui](https://assista
 npx skills add assistant-ui/skills
 ```
 
+### Antigravity
+
+```bash
+agy plugin install https://github.com/assistant-ui/skills/tree/main/assistant-ui
+```
+
 ## Available Skills
 
 | Skill | Description |
