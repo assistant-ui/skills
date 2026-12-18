@@ -26,6 +26,7 @@ npx skills add assistant-ui/skills
 | `/markdown` | Markdown rendering, syntax highlighting, LaTeX, Mermaid, Streamdown |
 | `/react-mcp` | User-managed MCP server UIs (connect, OAuth, elicitation) |
 | `/observability` | Backend tracing (Langfuse, LangSmith, Helicone) and span visualization |
+| `/memory` | Long-term user memory across threads with supermemory, and a panel to see and forget it |
 | `/react-native` | Expo and React Native chat with `@assistant-ui/react-native` |
 | `/ink` | Terminal chat with `@assistant-ui/react-ink` |
 | `/update` | Upgrade assistant-ui and the AI SDK, run codemods, apply migrations |

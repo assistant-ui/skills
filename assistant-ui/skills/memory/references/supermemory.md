@@ -1,0 +1,137 @@
+# supermemory
+
+supermemory extracts facts from conversations, keeps a maintained profile per namespace, and serves relevant memories back on the next turn. `withSupermemory` from `@supermemory/tools/ai-sdk` wraps an AI SDK language model (v5, v6 and v7): before each call it adds the profile and, in `query` or `full` mode, memories relevant to the newest user message; after the reply it saves the conversation as one document keyed by `id`.
+
+## Environment
+
+```sh
+SUPERMEMORY_API_KEY=sm_...
+```
+
+Create the key in the supermemory console at `https://console.supermemory.ai`. Keep it on the server.
+
+## Install
+
+```sh
+npm install @supermemory/tools supermemory
+```
+
+`@supermemory/tools` provides `withSupermemory`. `supermemory` is the API client for the memory panel routes.
+
+## Wrap the model in the chat route
+
+`AssistantChatTransport` sends `id` (the thread id), `messages` and `system` in the body. Resolve the namespace from the session. In an existing route only the model changes; keep its tools and other options.
+
+```ts
+import { openai } from "@ai-sdk/openai";
+import {
+  streamText,
+  convertToModelMessages,
+  createUIMessageStreamResponse,
+  toUIMessageStream,
+} from "ai";
+import type { UIMessage } from "ai";
+import { withSupermemory } from "@supermemory/tools/ai-sdk";
+import { auth } from "@/auth";
+
+export async function POST(req: Request) {
+  const session = await auth();
+  if (!session?.user?.id) return new Response(null, { status: 401 });
+
+  const {
+    id,
+    messages,
+    system,
+  }: { id: string; messages: UIMessage[]; system?: string } = await req.json();
+
+  const model = withSupermemory(openai("gpt-6-luna"), {
+    namespace: `user_${session.user.id}`,
+    id,
+    mode: "full",
+  });
+
+  const result = streamText({
+    abortSignal: req.signal,
+    model,
+    instructions: system,
+    messages: await convertToModelMessages(messages),
+  });
+
+  return createUIMessageStreamResponse({
+    stream: toUIMessageStream({ stream: result.stream }),
+  });
+}
+```
+
+`auth()` stands for the app's session lookup (Clerk, better-auth, Auth.js). Options:
+
+- `mode`: `"profile"` (default) adds the profile once to the system prompt; `"query"` appends memories relevant to each user message to that message; `"full"` does both.
+- `addMemory`: `"always"` (default) saves the conversation; `"never"` only reads, for temporary or incognito threads.
+- `includeToolCalls`: `false` by default, so large tool payloads stay out of what gets extracted.
+- `skipMemoryOnError`: `true` by default, so a failed or slow retrieval runs the turn without memories and retries on the next user message. `false` fails the request instead.
+- `promptTemplate`: `(data) => string` formats the injected block from `data.userMemories`, `data.generalSearchMemories` and the raw `data.searchResults`.
+
+## Memory panel
+
+Back the Memory element (memory chips, standalone mode) with the user's profile. Both routes resolve the namespace from the session.
+
+```ts
+import { Supermemory } from "supermemory";
+import { auth } from "@/auth";
+
+const client = new Supermemory();
+
+async function userNamespace() {
+  const session = await auth();
+  return session?.user?.id ? `user_${session.user.id}` : undefined;
+}
+
+export async function GET() {
+  const namespace = await userNamespace();
+  if (!namespace) return new Response(null, { status: 401 });
+
+  const { profile } = await client.profile(namespace);
+  const memories = [...profile.static, ...profile.dynamic].filter(
+    (memory) => !memory.id.startsWith("aggregated_"),
+  );
+  return Response.json(memories);
+}
+
+export async function DELETE(req: Request) {
+  const namespace = await userNamespace();
+  if (!namespace) return new Response(null, { status: 401 });
+
+  const { id }: { id: string } = await req.json();
+  await client.memories.forget(namespace, { ids: [id] });
+  return new Response(null, { status: 204 });
+}
+```
+
+Map each `{ id, memory }` item to a chip `{ id, text: memory, change: "existing" }` and call the `DELETE` route from `onForget`. `profile.static` holds durable facts and `profile.dynamic` recent context.
+
+The saved conversation's document id is the thread id, so when a thread is deleted, delete its document as well:
+
+```ts
+await client.documents.delete(namespace, { ids: [threadId] });
+```
+
+## Profile buckets
+
+Buckets are named profile sections whose descriptions guide which memories land in each. Set them once per namespace (the call updates existing names and adds new ones), then read only what an assistant needs.
+
+```ts
+await client.profiles.setBuckets(namespace, {
+  buckets: {
+    preferences: "How the user likes answers: tone, length, format, language",
+    projects: "What the user is building, its stack, and current goals",
+  },
+});
+
+const { profile } = await client.profile(namespace, { buckets: ["projects"] });
+```
+
+`profile.buckets` maps each bucket name to `{ id, memory }` items, which can drive one Memory element per bucket.
+
+## Verify
+
+State a durable fact in one thread ("I'm vegetarian"), wait about a minute, then ask a related question in a new thread. The answer should use the fact, and `client.list(namespace, "memories")` should return it. If it does not, confirm both requests resolved the same namespace and that `SUPERMEMORY_API_KEY` is set in the runtime handling the request.

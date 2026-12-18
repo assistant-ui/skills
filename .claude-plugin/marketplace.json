@@ -28,6 +28,7 @@
         "./skills/markdown",
         "./skills/react-mcp",
         "./skills/observability",
+        "./skills/memory",
         "./skills/react-native",
         "./skills/ink",
         "./skills/update"
