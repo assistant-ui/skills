@@ -22,7 +22,7 @@ assistant-ui has no built-in memory: thread persistence stores messages, but not
 4. Verify across two threads: state a fact in one, ask about it in a new one.
 5. Add the memory panel (Memory element in standalone mode plus two routes) when users should see and forget what is stored.
 
-## Route boundary
+## Route handler boundary
 
 Keep the key and every supermemory call on the server. `AssistantChatTransport` sends the thread id as `id` in the request body next to `messages` and `system`; read all three from `req.json()`, pass `system` to `streamText` as `instructions`, and await `convertToModelMessages(messages)`.
 
@@ -47,6 +47,10 @@ Namespaces allow letters, digits, `_`, `:` and `-`, up to 100 characters. Build 
 
 - The namespace comes from the request body or a module-level constant. Resolve it from the session inside the handler.
 
+**Every request returns 401 with Auth.js**
+
+- Auth.js v5 leaves `id` off `session.user` by default. Add the session callback from the Auth.js integration page so the namespace has a stable user id.
+
 **`withSupermemory` throws that `id` is required**
 
 - A custom `prepareSendMessagesRequest` returned its own `body` and left out `id`. Keep `id` in that body; `AssistantChatTransport` sends it by default.
@@ -58,7 +62,11 @@ Namespaces allow letters, digits, `_`, `:` and `-`, up to 100 characters. Build 
 
 **The wrapped model is created once at module scope**
 
-- Create it per request. It needs that request's namespace and thread id, and it caches memories for one conversation.
+- Create it per request, since it needs that request's namespace and thread id.
+
+**`setBuckets` returns 404**
+
+- A namespace does not exist until something is saved to it. Set buckets after the user's first conversation, not at sign-up.
 
 ## Related Skills
 

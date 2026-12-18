@@ -36,7 +36,7 @@ import { auth } from "@/auth";
 
 export async function POST(req: Request) {
   const session = await auth();
-  if (!session?.user?.id) return new Response(null, { status: 401 });
+  if (!session?.user?.id) return new Response("Unauthorized", { status: 401 });
 
   const {
     id,
@@ -63,13 +63,12 @@ export async function POST(req: Request) {
 }
 ```
 
-`auth()` stands for the app's session lookup (Clerk, better-auth, Auth.js). Options:
+`auth()` stands for the app's session lookup (Clerk, better-auth, Auth.js). It must return a stable user id; Auth.js adds `id` to the session only through a callback. Options:
 
-- `mode`: `"profile"` (default) adds the profile once to the system prompt; `"query"` appends memories relevant to each user message to that message; `"full"` does both.
+- `mode`: `"profile"` adds the user's profile, `"query"` adds memories relevant to the newest user message, and `"full"` adds both. The example sets it explicitly.
 - `addMemory`: `"always"` (default) saves the conversation; `"never"` only reads, for temporary or incognito threads.
 - `includeToolCalls`: `false` by default, so large tool payloads stay out of what gets extracted.
 - `skipMemoryOnError`: `true` by default, so a failed or slow retrieval runs the turn without memories and retries on the next user message. `false` fails the request instead.
-- `promptTemplate`: `(data) => string` formats the injected block from `data.userMemories`, `data.generalSearchMemories` and the raw `data.searchResults`.
 
 ## Memory panel
 
@@ -117,7 +116,7 @@ await client.documents.delete(namespace, { ids: [threadId] });
 
 ## Profile buckets
 
-Buckets are named profile sections whose descriptions guide which memories land in each. Set them once per namespace (the call updates existing names and adds new ones), then read only what an assistant needs.
+Buckets are named profile sections whose descriptions guide which memories land in each. A namespace exists once something is saved to it and `setBuckets` returns 404 before that, so set them after the user's first conversation. The call updates the buckets you send and leaves the others alone, so repeating it is safe. Then read only what an assistant needs.
 
 ```ts
 await client.profiles.setBuckets(namespace, {
