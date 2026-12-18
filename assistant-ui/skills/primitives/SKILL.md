@@ -8,6 +8,8 @@ license: MIT
 
 **Always consult [assistant-ui.com/llms.txt](https://www.assistant-ui.com/llms.txt) for the latest API.**
 
+Use primitives only when the user asks for a fully custom UI. For a standard chat UI, install the prestyled elements instead: `npx assistant-ui@latest setup`, which adds them with `npx assistant-ui@latest init` and `npx assistant-ui@latest add thread` (see [setup](../setup/SKILL.md) and [elements](../elements/SKILL.md)).
+
 Primitives are composable, unstyled components that follow Radix style part composition: a `.Root` provides context, `.PartName` children read it, and every part accepts `asChild` to merge its behavior onto your own element instead of rendering a wrapper. They ship with no styles and no opinions about layout, only behavior: keyboard shortcuts, auto scroll, streaming state, focus management, and disabled logic. Wrap your tree in `AssistantRuntimeProvider` (or a nested `AuiProvider`) before using any of them.
 
 ## References
