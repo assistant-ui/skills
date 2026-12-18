@@ -8,6 +8,14 @@ license: MIT
 
 **Always consult [assistant-ui.com/llms.txt](https://www.assistant-ui.com/llms.txt) for the latest API.**
 
+## Start here: building a chat UI
+
+- **Standard chat UI:** install the prestyled elements (`thread`, `thread-list`, ...) from the shadcn registry. They are copied into the project under `components/assistant-ui/`, so the `@assistant-ui/react` types show only the runtime and the unstyled primitives.
+- **How:** run `npx assistant-ui@latest setup` (add `--unattended` when nobody will answer). It guides the install, which adds the elements with `npx assistant-ui@latest init` and `npx assistant-ui@latest add thread`. Outside a setup session those two commands stop a coding agent and point it to `setup`; pass `--force` only when the user asked for the manual path. See [setup](../setup/SKILL.md) and [elements](../elements/SKILL.md).
+- **Primitives** (`ThreadPrimitive`, `ComposerPrimitive`, `MessagePrimitive`): only when the user asks for a fully custom UI. See [primitives](../primitives/SKILL.md).
+- `@assistant-ui/react-ui` and `@assistant-ui/styles` are retired; don't install them.
+- Install guide: [assistant-ui.com/docs/installation](https://www.assistant-ui.com/docs/installation).
+
 React library for AI chat interfaces: unstyled primitives, a styled elements catalog, a runtime that adapts any backend, and optional cloud persistence. Current line is `@assistant-ui/react` 0.15.x on AI SDK v7 through `@assistant-ui/ai-sdk`.
 
 ## References
@@ -19,8 +27,8 @@ React library for AI chat interfaces: unstyled primitives, a styled elements cat
 
 | Use Case | Reach for |
 |----------|-----------|
-| Chat UI in an afternoon | `npx assistant-ui@latest create`, then the `thread` element |
-| Full control over markup | Primitives (`ThreadPrimitive`, `ComposerPrimitive`, `MessagePrimitive`) |
+| Standard chat UI | `npx assistant-ui@latest setup`, which adds the `thread` element |
+| A fully custom UI the user asked for | Primitives (`ThreadPrimitive`, `ComposerPrimitive`, `MessagePrimitive`) |
 | Existing AI backend | A runtime adapter (AI SDK, LangGraph, LangChain, ADK, A2A, AG-UI, Eve, OpenCode) or `useLocalRuntime` |
 | Tools with UI | `"use generative"` toolkits, tool UI, generative UI |
 | Multi-thread apps | Thread list elements plus Assistant Cloud or your own adapter |

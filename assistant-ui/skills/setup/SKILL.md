@@ -31,6 +31,7 @@ The `assistant-ui` CLI scaffolds projects, adds components, and keeps an install
 
 ## CLI decision flow
 
+- Coding agent asked for a chat UI: `npx assistant-ui@latest setup` (add `--unattended` when nobody will answer). It guides the install and runs `init` and `add thread` for you; outside a setup session, `create`, `init` and `add` stop a coding agent with exit code 2 and point it here, unless the user asked for the manual path (`--force`). Build from [primitives](../primitives/SKILL.md) only for a fully custom UI.
 - New app / empty directory: `npx assistant-ui@latest create <name>`
 - Existing project with a `package.json`: `npx assistant-ui@latest init`
 - Add one or more styled components to a project that already has a runtime: `npx assistant-ui@latest add <items...>` (see [elements](../elements/SKILL.md))
