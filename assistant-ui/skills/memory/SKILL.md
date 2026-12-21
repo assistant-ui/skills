@@ -8,6 +8,15 @@ license: MIT
 
 **Always consult [assistant-ui.com/llms.txt](https://www.assistant-ui.com/llms.txt) for the latest API.**
 
+For supermemory itself, consult [supermemory.ai/docs/llms.txt](https://supermemory.ai/docs/llms.txt). The pages this skill relies on:
+
+- [Vercel AI SDK](https://supermemory.ai/docs/integrations/ai-sdk.md): `withSupermemory` setup, modes and options.
+- [Namespaces](https://supermemory.ai/docs/concepts/container-tags.md): naming rules and choosing a convention.
+- [User profiles](https://supermemory.ai/docs/recall/user-profiles.md): reading the profile behind the memory panel.
+- [Profile buckets](https://supermemory.ai/docs/user-profiles/buckets.md): creating and reading buckets.
+- [Memory operations](https://supermemory.ai/docs/recall/memory-operations.md): forgetting memories.
+- [Document operations](https://supermemory.ai/docs/ingestion/document-operations.md): deleting a thread's document.
+
 assistant-ui has no built-in memory: thread persistence stores messages, but nothing carries what the assistant learned about a user into the next thread. supermemory is the official memory integration. It extracts facts from conversations, keeps a profile per user, and serves the relevant parts back on the next turn.
 
 ## References
@@ -20,7 +29,7 @@ assistant-ui has no built-in memory: thread persistence stores messages, but not
 2. Add `SUPERMEMORY_API_KEY` to the server environment and install `@supermemory/tools` and `supermemory`.
 3. Wrap the model with `withSupermemory`, using a namespace derived from the signed-in user and the `id` the transport sends as the thread id.
 4. Verify across two threads: state a fact in one, ask about it in a new one.
-5. Add the memory panel (Memory element in standalone mode plus two routes) when users should see and forget what is stored.
+5. Add the memory panel ([Memory element](https://www.assistant-ui.com/elements/memory-chips) in standalone mode plus two routes) when users should see and forget what is stored.
 
 ## Route handler boundary
 
