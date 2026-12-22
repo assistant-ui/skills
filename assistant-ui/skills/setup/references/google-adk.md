@@ -24,7 +24,7 @@ import { InMemoryRunner, LlmAgent } from "@google/adk";
 
 const agent = new LlmAgent({
   name: "my_agent",
-  model: "gemini-2.5-flash",
+  model: "gemini-3.5-flash-lite",
   instruction: "You are a helpful assistant.",
 });
 const runner = new InMemoryRunner({ agent, appName: "my-app" });
