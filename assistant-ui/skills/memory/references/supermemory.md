@@ -63,7 +63,7 @@ export async function POST(req: Request) {
 }
 ```
 
-`auth()` stands for the app's session lookup (Clerk, better-auth, Auth.js). It must return a stable user id; Auth.js adds `id` to the session only through a callback. Options:
+`auth()` here is Auth.js's session lookup, which has `id` only after its session callback. With Clerk, use `const { userId } = await auth()` from `@clerk/nextjs/server`; with better-auth, read `session.user.id` from `auth.api.getSession({ headers: await headers() })`. Options:
 
 - `mode`: `"profile"` adds the user's profile, `"query"` adds memories relevant to the newest user message, and `"full"` adds both. The example sets it explicitly.
 - `addMemory`: `"always"` (default) saves the conversation; `"never"` only reads, for temporary or incognito threads.
@@ -100,7 +100,8 @@ export async function DELETE(req: Request) {
   const namespace = await userNamespace();
   if (!namespace) return new Response(null, { status: 401 });
 
-  const { id }: { id: string } = await req.json();
+  const { id }: { id?: unknown } = await req.json();
+  if (typeof id !== "string" || !id) return new Response(null, { status: 400 });
   // Success can still list ids it couldn't forget, so check errors.
   const { errors } = await client.memories.forget(namespace, { ids: [id] });
   if (errors.length > 0) return Response.json({ errors }, { status: 404 });
@@ -108,7 +109,7 @@ export async function DELETE(req: Request) {
 }
 ```
 
-Map each `{ id, memory }` item to a chip `{ id, text: memory, change: "existing" }` and call the `DELETE` route from `onForget`, putting the chip back if the route fails. `profile.static` holds durable facts and `profile.dynamic` recent context.
+Map each `{ id, memory }` item to a chip `{ id, text: memory, change: "existing" }` and call the `DELETE` route from `onForget`, putting the chip back if the route fails. Render the list with `key={userId}` from the client session, so an account switch remounts it and the previous user's chips, or a late response for them, never show. `profile.static` holds durable facts and `profile.dynamic` recent context.
 
 The saved conversation's document id is the thread id, so when a thread is deleted, delete its document as well. Like `forget`, it can succeed with ids in `errors`: a document that is still processing can't be deleted yet, so retry it once it's done.
 
