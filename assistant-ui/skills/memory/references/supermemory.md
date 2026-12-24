@@ -101,17 +101,19 @@ export async function DELETE(req: Request) {
   if (!namespace) return new Response(null, { status: 401 });
 
   const { id }: { id: string } = await req.json();
-  await client.memories.forget(namespace, { ids: [id] });
+  // Success can still list ids it couldn't forget, so check errors.
+  const { errors } = await client.memories.forget(namespace, { ids: [id] });
+  if (errors.length > 0) return Response.json({ errors }, { status: 404 });
   return new Response(null, { status: 204 });
 }
 ```
 
-Map each `{ id, memory }` item to a chip `{ id, text: memory, change: "existing" }` and call the `DELETE` route from `onForget`. `profile.static` holds durable facts and `profile.dynamic` recent context.
+Map each `{ id, memory }` item to a chip `{ id, text: memory, change: "existing" }` and call the `DELETE` route from `onForget`, putting the chip back if the route fails. `profile.static` holds durable facts and `profile.dynamic` recent context.
 
-The saved conversation's document id is the thread id, so when a thread is deleted, delete its document as well:
+The saved conversation's document id is the thread id, so when a thread is deleted, delete its document as well. Like `forget`, it can succeed with ids in `errors`: a document that is still processing can't be deleted yet, so retry it once it's done.
 
 ```ts
-await client.documents.delete(namespace, { ids: [threadId] });
+const { errors } = await client.documents.delete(namespace, { ids: [threadId] });
 ```
 
 ## Profile buckets
@@ -123,15 +125,15 @@ const namespace = "<the signed-in user's namespace>";
 
 await client.profiles.setBuckets(namespace, {
   buckets: {
-    preferences: "How the user likes answers: tone, length, format, language",
-    projects: "What the user is building, its stack, and current goals",
+    projects: "What the user is building, its stack, and where it stands",
+    goals: "What the user wants to learn or get done next",
   },
 });
 
 const { profile } = await client.profile(namespace, { buckets: ["projects"] });
 ```
 
-`profile.buckets` maps each bucket name to `{ id, memory }` items, which can drive one Memory element per bucket.
+`profile.buckets` maps each bucket name to `{ id, memory }` items, which can drive one Memory element per bucket. Every namespace also has a built-in `preferences` bucket, so there's no need to define it.
 
 ## Verify
 
