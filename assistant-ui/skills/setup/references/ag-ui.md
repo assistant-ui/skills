@@ -1,136 +1,336 @@
-# AG-UI Runtime
+# AG-UI
 
-`@assistant-ui/react-ag-ui` wires the [AG-UI (Agent-User Interaction) protocol](https://github.com/ag-ui-protocol/ag-ui) into assistant-ui: streaming text, thinking/reasoning, tool calls, state snapshots and deltas, subagent nesting, and custom events, against any AG-UI-compliant server (CopilotKit-based backends included).
+`@assistant-ui/react-ag-ui` connects any backend that speaks the AG-UI protocol: CopilotKit, Pydantic AI, Mastra, LangGraph through its AG-UI adapter, or a server of your own that streams AG-UI events. Use it when the agent framework offers an AG-UI endpoint and has no assistant-ui adapter of its own. Compared with A2A, AG-UI also carries tool calls, tools that run in the browser, and shared state.
 
 ## Contents
 
-- [Install](#install) | [Quickstart](#quickstart) | [Runtime options](#runtime-options) | [Loading history](#loading-conversation-history) | [Agent state](#agent-state) | [Interrupts](#interrupts-experimental) | [Subagents](#subagents) | [Supported events and custom data](#supported-events-and-custom-events)
+- [Install and wiring](#install-and-wiring)
+- [What the agent receives](#what-the-agent-receives)
+- [Tools](#tools)
+- [Approvals and interrupts](#approvals-and-interrupts)
+- [Agent state](#agent-state)
+- [Threads, history and rejoining a run](#threads-history-and-rejoining-a-run)
+- [Custom events and subagents](#custom-events-and-subagents)
+- [Other options](#other-options)
+- [Gotchas](#gotchas)
 
-## Install
+## Install and wiring
 
 ```bash
-npm install @assistant-ui/react @assistant-ui/react-ag-ui @ag-ui/client
+npm install @assistant-ui/react @assistant-ui/react-ag-ui @ag-ui/client zod
 ```
 
-A full reference implementation: [`examples/with-ag-ui`](https://github.com/assistant-ui/assistant-ui/tree/main/examples/with-ag-ui), or `npx assistant-ui@latest create my-app -e with-ag-ui`.
+`@ag-ui/client` has to be a 1.x version and `zod` a 4.x version.
 
-## Quickstart
+A server with Pydantic AI (`pip install 'pydantic-ai-slim[ag-ui,openai]' uvicorn`), started with `uvicorn server:app --port 8000`:
 
-```tsx title="app/MyRuntimeProvider.tsx"
+```python title="server.py"
+from pydantic_ai import Agent
+from pydantic_ai.ui.ag_ui import AGUIAdapter
+from starlette.applications import Starlette
+from starlette.middleware.cors import CORSMiddleware
+from starlette.requests import Request
+from starlette.responses import Response
+from starlette.routing import Route
+
+agent = Agent("openai-responses:gpt-6-luna", instructions="Be concise.")
+
+
+async def run_agent(request: Request) -> Response:
+    return await AGUIAdapter.dispatch_request(request, agent=agent)
+
+
+app = CORSMiddleware(
+    Starlette(routes=[Route("/agent", run_agent, methods=["POST"])]),
+    allow_origins=["http://localhost:3000"],
+    allow_methods=["POST"],
+    allow_headers=["Content-Type", "Authorization"],
+)
+```
+
+More on Pydantic AI, including runs that survive a closed tab, is in [agent SDKs](./agent-sdks.md#pydantic-ai).
+
+```tsx title="app/assistant.tsx"
 "use client";
 
-import { useMemo } from "react";
+import { useState } from "react";
+import { HttpAgent } from "@ag-ui/client";
 import { AssistantRuntimeProvider } from "@assistant-ui/react";
 import { useAgUiRuntime } from "@assistant-ui/react-ag-ui";
-import { HttpAgent } from "@ag-ui/client";
+import { Thread } from "@/components/assistant-ui/elements/thread.aui";
 
-export function MyRuntimeProvider({ children }: { children: React.ReactNode }) {
-  const agent = useMemo(() => new HttpAgent({ url: "http://localhost:8000/agent" }), []);
-  const runtime = useAgUiRuntime({ agent });
-  return <AssistantRuntimeProvider runtime={runtime}>{children}</AssistantRuntimeProvider>;
+export function Assistant() {
+  const [agent] = useState(
+    () => new HttpAgent({ url: "http://localhost:8000/agent" }),
+  );
+  const runtime = useAgUiRuntime({
+    agent,
+    onError: (error) => console.error(error),
+  });
+
+  return (
+    <AssistantRuntimeProvider runtime={runtime}>
+      <main className="h-dvh">
+        <Thread />
+      </main>
+    </AssistantRuntimeProvider>
+  );
 }
 ```
 
-The runtime parses `TEXT_MESSAGE_*`, `TOOL_CALL_*`, `STATE_SNAPSHOT`, and the rest of the AG-UI event stream into assistant-ui messages. `showThinking` (default `true`) toggles whether `THINKING_*`/`REASONING_*` events render as visible reasoning. Adapters (attachments, speech, dictation, feedback, history) use the standard slots; multi-thread uses `adapters.threadList` (experimental).
+Keep one agent instance for the whole session. For authentication pass `headers` to `HttpAgent`, and assign `agent.headers` when the token changes. The server has to allow those headers through CORS and check them.
 
-## Runtime options
+## What the agent receives
 
-| Option | Type | Description |
-| --- | --- | --- |
-| `agent` | `HttpAgent` | Required; an AG-UI client agent from `@ag-ui/client` |
-| `logger` | `Partial<Logger>` | Overrides for event-parser warnings and run lifecycle logs |
-| `showThinking` | `boolean` | Render `THINKING_*`/`REASONING_*` as visible reasoning (default `true`) |
-| `autoCancelPendingToolCalls` | `boolean` | Auto-cancel unresolved client-side tool calls on send/edit/reload (default `true`) |
-| `onError` / `onCancel` | callbacks | `RUN_ERROR`/protocol errors, and run cancellation |
-| `adapters` | `UseAgUiRuntimeAdapters` | `attachments`, `speech`, `dictation`, `feedback`, `history`, `threadList` |
+Each run posts one `RunAgentInput`:
 
-## Loading conversation history
+| Field | Content |
+| --- | --- |
+| `messages` | The whole thread |
+| `tools` | The frontend and human tools registered in the browser |
+| `context` | The system instructions as an entry with `description: "system"`, then the entries from `getRunContext` |
+| `state` | The shared state, `{}` at first |
+| `forwardedProps` | Model settings, and the message's `runConfig.custom` as `runConfig` |
+| `resume` | Answers to interrupts, only on a run that continues one |
 
-Convert persisted AG-UI messages with `fromAgUiMessages` inside a history adapter's `load`:
+Instructions set with assistant-ui arrive as `context`, not as a system message. An agent that ignores `context` ignores them. Everything here comes from the browser, so the server must not use it for authorization.
 
-```tsx
-import { fromAgUiMessages } from "@assistant-ui/react-ag-ui";
-import { ExportedMessageRepository } from "@assistant-ui/react";
+## Tools
 
-const runtime = useAgUiRuntime({
-  agent,
-  adapters: {
-    history: {
-      async load() {
-        const { messages } = await fetch("/agents/state").then((r) => r.json());
-        return ExportedMessageRepository.fromArray(fromAgUiMessages(messages));
-      },
-      async append() {
-        /* persist the newly sent message on your backend */
-      },
+- **Tools of the agent:** register a toolkit entry with the same name, `type: "backend"` and `render`, to draw them. See [tool UI](../../tools/references/tool-ui.md).
+- **Tools of the browser:** register them with a schema and `execute`. They are sent as `tools`, the agent calls them, and the result starts the next run by itself. `execute` runs after the run ends, because only then is it known that no approval holds the call.
+
+```tsx title="app/toolkit.tsx"
+"use client";
+
+import { defineToolkit } from "@assistant-ui/react";
+import { z } from "zod";
+
+export const toolkit = defineToolkit({
+  copy_to_clipboard: {
+    type: "frontend",
+    description: "Copy text to the user's clipboard.",
+    parameters: z.object({ text: z.string() }),
+    execute: async ({ text }) => {
+      await navigator.clipboard.writeText(text);
+      return { copied: true };
     },
+    renderText: { running: "Copying", complete: "Copied to clipboard" },
   },
 });
 ```
 
-Messages sent during a live session always reach the agent through the run input regardless of `append`; a no-op `append` only works when your backend already persists the conversation itself. `fromAgUiMessages` reconstructs text, reasoning (including an `encryptedValue` carried at `providerMetadata.agui.encryptedValue`), tool calls, and multimodal attachments (`image`, `audio`, `video`, `document`; legacy `binary` parts that only reference a file id are not restored). An assistant message whose tool call has no matching result reconstructs as `requires-action`, matching a live pending call. Interrupts restore only if your backend persists the runtime's own `metadata.custom.agui.interrupts` array alongside the message.
+Register it on the provider with `config={AuiConfig({ tools: Tools({ toolkit }) })}`. If the user sends a new message while a browser tool still waits, the open calls are answered with an error. `autoCancelPendingToolCalls: false` turns that off.
+
+## Approvals and interrupts
+
+An agent pauses by ending a run with an interrupt:
+
+```json
+{
+  "type": "RUN_FINISHED",
+  "threadId": "thread_1",
+  "runId": "run_1",
+  "outcome": {
+    "type": "interrupt",
+    "interrupts": [
+      {
+        "id": "int_1",
+        "reason": "tool_call",
+        "toolCallId": "call_1",
+        "message": "Delete report.pdf?"
+      }
+    ]
+  }
+}
+```
+
+With `reason: "tool_call"` and the id of a call in the thread, the stock `Thread` renders Allow and Deny on that call. The next run carries `resume: [{ interruptId, status: "resolved", payload: { approved, reason? } }]`. A denial is also `resolved`, with `approved: false`.
+
+It stays with the hooks when any interrupt of the run has another reason, names no visible call, or has a `responseSchema` that needs more than `approved` and `reason`:
+
+```tsx title="components/interrupts.tsx"
+"use client";
+
+import {
+  useAgUiInterrupts,
+  useAgUiSubmitInterruptResponses,
+} from "@assistant-ui/react-ag-ui";
+
+export function Interrupts() {
+  const interrupts = useAgUiInterrupts();
+  const submit = useAgUiSubmitInterruptResponses();
+  const open = interrupts.filter(({ reason }) => reason === "confirmation");
+  if (open.length === 0 || open.length !== interrupts.length) return null;
+
+  const answer = (approved: boolean) =>
+    submit(
+      open.map(({ id }) => ({
+        interruptId: id,
+        status: "resolved",
+        payload: { approved },
+      })),
+    );
+
+  return (
+    <div>
+      {open.map(({ id, message }) => (
+        <p key={id}>{message}</p>
+      ))}
+      <button onClick={() => answer(true)}>Confirm</button>
+      <button onClick={() => answer(false)}>Reject</button>
+    </div>
+  );
+}
+```
+
+One `submit` has to answer every open interrupt. While one is open, a normal message is refused. To let the user move on instead, call `useAgUiSteerAway()` with the new text: it cancels the open interrupts and starts a run with that message.
+
+If approving a call shows the same request again after a reload, the server stores the thread itself and appended the transcript a second time. Set `resumeTranscript: "appended"` for such a host (Microsoft Agent Framework is one). Leave the default `"full"` for a server that rebuilds the run from `messages`.
 
 ## Agent state
 
-`useAgUiState<T>()` mirrors the agent's `STATE_SNAPSHOT`/`STATE_DELTA` snapshot live; `useAgUiSetState<T>()` stages an optimistic update sent as the `state` field of the **next** run (not a live channel into an in-flight run):
+```tsx title="components/research-topic.tsx"
+"use client";
 
-```tsx
-import { useAgUiState, useAgUiSetState } from "@assistant-ui/react-ag-ui";
+import { useAgUiSetState, useAgUiState } from "@assistant-ui/react-ag-ui";
 
-const state = useAgUiState<{ topic: string; sources: string[] }>();
-const setState = useAgUiSetState<{ topic: string; sources: string[] }>();
-setState((prev) => ({ topic: prev?.topic ?? "market analysis", sources: [...(prev?.sources ?? []), "sec-filings"] }));
+type Research = { topic: string; sources: string[] };
+
+export function ResearchTopic() {
+  const state = useAgUiState<Research>();
+  const setState = useAgUiSetState<Research>();
+  return (
+    <input
+      value={state?.topic ?? ""}
+      onChange={(e) =>
+        setState((prev) => ({
+          sources: prev?.sources ?? [],
+          topic: e.target.value,
+        }))
+      }
+    />
+  );
+}
 ```
 
-Works with any AG-UI agent (Mastra, Pydantic AI, CrewAI, LangGraph via an AG-UI adapter). Keep it distinct from `useAuiState` (assistant-ui's own client state) and your own app state.
+`STATE_SNAPSHOT` replaces the state and `STATE_DELTA` patches it, both live. A change made in the browser goes out with the next run. A run in progress does not see it.
 
-## Interrupts (experimental)
+## Threads, history and rejoining a run
 
-When `RUN_FINISHED` carries `outcome = { type: "interrupt", interrupts: [...] }`, the active message becomes `requires-action` with `reason: "interrupt"` and the payload lands on `metadata.custom.agui.interrupts`.
+Without adapters there is one thread, and a reload empties it. The server stores the AG-UI messages, and `fromAgUiMessages` turns them back into thread messages. `/api/threads` stands for your own endpoints:
 
-```tsx
-const runtime = useAgUiRuntime({ agent });
-const pending = runtime.unstable_getPendingInterrupts();
-await runtime.unstable_submitInterruptResponses(
-  pending.map((i) => ({ interruptId: i.id, status: "resolved", payload: { approved: true } })),
-);
+```tsx title="app/assistant.tsx"
+"use client";
+
+import { useEffect, useMemo, useState } from "react";
+import { HttpAgent } from "@ag-ui/client";
+import {
+  AssistantRuntimeProvider,
+  ExportedMessageRepository,
+  type ThreadHistoryAdapter,
+} from "@assistant-ui/react";
+import {
+  fromAgUiMessages,
+  useAgUiRuntime,
+  type UseAgUiThreadListAdapter,
+} from "@assistant-ui/react-ag-ui";
+import { Thread } from "@/components/assistant-ui/elements/thread.aui";
+import { ThreadList } from "@/components/assistant-ui/elements/thread-list.aui";
+
+const loadMessages = async (threadId: string) => {
+  const response = await fetch(`/api/threads/${threadId}`);
+  if (response.status === 404) return ExportedMessageRepository.fromArray([]);
+  const { messages } = await response.json();
+  return ExportedMessageRepository.fromArray(fromAgUiMessages(messages));
+};
+
+export function Assistant({ initialThreadId }: { initialThreadId: string }) {
+  const [agent] = useState(
+    () =>
+      new HttpAgent({
+        url: "http://localhost:8000/agent",
+        threadId: initialThreadId,
+      }),
+  );
+  const [threadId, setThreadId] = useState(initialThreadId);
+  const [threads, setThreads] = useState<{ id: string; title: string }[]>([]);
+
+  useEffect(() => {
+    void fetch("/api/threads")
+      .then((response) => response.json())
+      .then(setThreads);
+  }, [threadId]);
+
+  const history = useMemo<ThreadHistoryAdapter>(
+    () => ({
+      load: () => loadMessages(agent.threadId),
+      // The server stores the messages of every run.
+      append: async () => {},
+    }),
+    [agent],
+  );
+
+  const select = (id: string) => {
+    agent.threadId = id;
+    setThreadId(id);
+  };
+  const threadList: UseAgUiThreadListAdapter = {
+    threadId,
+    threads: threads.map((thread) => ({ status: "regular", ...thread })),
+    onSwitchToNewThread: () => select(crypto.randomUUID()),
+    onSwitchToThread: async (id) => {
+      select(id);
+      const { messages } = await loadMessages(id);
+      return { messages: messages.map(({ message }) => message) };
+    },
+  };
+
+  const runtime = useAgUiRuntime({ agent, adapters: { history, threadList } });
+
+  return (
+    <AssistantRuntimeProvider runtime={runtime}>
+      <main className="grid h-dvh grid-cols-[240px_1fr]">
+        <ThreadList />
+        <Thread />
+      </main>
+    </AssistantRuntimeProvider>
+  );
+}
 ```
 
-`responses` must cover every open interrupt (missing, unknown, or expired ids reject before any network call). When the user ignores the prompt and sends a new message instead, `useAgUiSteerAway` cancels every open interrupt (`status: "cancelled"` by default) or unresolved client-side tool call, appends the message, and resumes in one run:
+- `history.load` restores the first thread, and `onSwitchToThread` the others.
+- An empty `append` is right only if the server stores the messages itself. Otherwise save them there.
+- To restore an open interrupt, store `metadata.custom.agui.interrupts` with the assistant message.
+- `adapters.threadList` is experimental and can change in any release.
 
-```tsx
-const steerAway = useAgUiSteerAway();
-await steerAway("actually, let's do something else");
-```
+Stop, a thread switch and a closed tab all end the request, and with it a run that lives inside the request. For runs that outlive the browser, the agent class implements AG-UI's `connect()`, and `load` and `onSwitchToThread` return `unstable_resume: true` while a run is active. The runtime then follows that run again, and leaving a thread only detaches. The Python package `assistant-stream` has such a server for Pydantic AI. See [durable threads](https://www.assistant-ui.com/docs/runtimes/ag-ui/durable-threads).
 
-## Subagents
+## Custom events and subagents
 
-A backend running the agents-as-tools pattern emits `SUBAGENT_STARTED`/`SUBAGENT_FINISHED`/`SUBAGENT_ERROR` plus a `subagentRunId` on every event that subagent produces. The runtime groups that activity into one nested assistant message per subagent run and attaches it to the spawning tool call as `ToolCallMessagePart.messages`, joined on `SUBAGENT_STARTED.parentToolCallId`. Render it with [`MessagePartPrimitive.Messages`](../../tools/SKILL.md) inside a tool renderer; no extra wiring needed. The run's `name`, `description`, `parentSubagentRunId`, `result`, `interruptIds`, and `errorCode` ride on the nested message's `metadata.custom.agui`.
+- `CUSTOM { name, value }` becomes a data part with that name. Register `makeAssistantDataUI({ name, render })` and mount it inside the provider. Without a renderer it stays hidden.
+- An `ACTIVITY_SNAPSHOT` becomes a data part named `agui-activity/<activityType>`. The types `a2ui-surface` and `mcp-apps` render on their own path.
+- `SUBAGENT_STARTED` with a `parentToolCallId` nests that subagent's messages under the tool call. See [multi-agent](../../tools/references/multi-agent.md). After a reload they come back flat.
 
-Two limits: nested structure does not survive a reload (thread restore reads the flattened wire shape, so a restored subagent call comes back at the root, though results and decisions are preserved), and nested human-in-the-loop has no resume path yet (a `suspended` `SUBAGENT_FINISHED` marks the nested message `requires-action` but nothing answers it). A subagent whose `parentToolCallId` names no reachable call, or whose parent chain is cyclic, falls back to flat rendering rather than being dropped.
+## Other options
 
-`@assistant-ui/react-langchain` exposes subagents as a discovery map instead (see [langchain.md](./langchain.md#subagent-and-subgraph-discovery)); AG-UI's explicit `parentToolCallId` gives a precise join that lets this runtime nest messages directly, which LangChain's namespace scheme cannot.
+| Option | Default | Effect |
+| --- | --- | --- |
+| `showThinking` | `true` | Show `REASONING_*` events |
+| `joinStrategy` | `"none"` | `"concat-content"` joins all assistant text of one run into one message |
+| `unstable_enableMessageQueue` | off | Accept messages during a run and send them when it settles |
+| `getRunContext` | none | Add `context` entries for each run, for example the open record |
 
-## Supported events and custom events
+Pass `adapters: { attachments }` for files. They go out as AG-UI content parts of the user message.
 
-| Event | Effect |
-| --- | --- |
-| `RUN_STARTED` / `RUN_FINISHED` | Toggles `isRunning`; `RUN_FINISHED.outcome` (success / interrupt) is honored |
-| `RUN_CANCELLED` / `RUN_ERROR` | Marks the in-flight message cancelled / errored, fires `onError` |
-| `TEXT_MESSAGE_*`, `THINKING_*`, `REASONING_*` | Streams text and reasoning content |
-| `TOOL_CALL_*` | Streams tool calls and attaches results |
-| `SUBAGENT_STARTED` / `_FINISHED` / `_ERROR` | Opens, completes, or errors a nested subagent message (see [Subagents](#subagents)) |
-| `STATE_SNAPSHOT` / `STATE_DELTA` | Replaces or JSON-Patches the agent's external state |
-| `MESSAGES_SNAPSHOT` | Replaces the full message list (thread restore) |
-| `CUSTOM` | Appended to the in-flight assistant message as a `data` part |
-| `RAW` | Unrecognized wire events, parsed and ignored |
+## Gotchas
 
-`CUSTOM` is AG-UI's application-data extension point: `CUSTOM { name: "sources", value: {...} }` becomes `{ type: "data", name: "sources", data: {...} }` on the assistant message, in arrival order, one part per name (repeats append separate parts). Data parts stay client-side (not sent back to the agent, and persisted as message JSON by a history adapter) and reset each run. Register a renderer per name:
+| Symptom | Cause | Fix |
+| --- | --- | --- |
+| The agent ignores the instructions | It does not read `context` | Read the entry with `description: "system"` on the server |
+| `cannot start a new run while interrupts are pending` | A normal message does not cancel an open interrupt | Answer it, or use `useAgUiSteerAway()` |
+| One reply shows as several messages | The agent uses a new message id per step | `joinStrategy: "concat-content"` |
+| A switched thread sends the old thread id | A new agent was created, or `threadId` was not changed | Keep one agent and set `agent.threadId` first |
+| Requests fail only in the browser | CORS on the agent server | Allow your origin and the headers you send |
 
-```tsx
-import { useAssistantDataUI } from "@assistant-ui/react";
-
-useAssistantDataUI({ name: "sources", render: ({ data }) => <SourceList sources={data.sources} /> });
-```
-
-Unmatched names render nothing unless a `Data` fallback component is registered, in which case it also receives framework plumbing event names (`on_interrupt`, `PredictState`, `Exit`, `hook_error`, `state_update_error`, `system:*`, `MultiAgentHandoff`) that some framework integrations emit over the same channel.
+Docs: https://www.assistant-ui.com/docs/runtimes/ag-ui/overview

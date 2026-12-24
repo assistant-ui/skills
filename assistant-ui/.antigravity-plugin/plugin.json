@@ -1,5 +1,5 @@
 {
   "name": "assistant-ui",
-  "version": "0.0.3",
-  "description": "Skills for assistant-ui, the React library for AI chat UX"
+  "version": "0.0.4",
+  "description": "Skills for building AI chat interfaces with assistant-ui in React, Vue, Solid, Svelte, React Native, and the terminal"
 }

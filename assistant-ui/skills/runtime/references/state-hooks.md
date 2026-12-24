@@ -1,286 +1,217 @@
-# State Hooks
+# State hooks
 
-Accessing assistant-ui runtime state and actions.
+`useAuiState`, `useAui` and `useAuiEvent`, imported from `@assistant-ui/react`, are how your components read, change and follow a chat. All three need `AssistantRuntimeProvider` above them.
 
-## useAui
+## Contents
 
-Get the runtime API for imperative actions. It does not subscribe to state, so its identity only changes on a structural change (for example, switching threads); reach for it in event handlers and imperative code, not to render a value.
+- [Scopes](#scopes)
+- [useAuiState](#useauistate)
+- [useAui](#useaui)
+- [Scopes that may be missing](#scopes-that-may-be-missing)
+- [Which thread, which message](#which-thread-which-message)
+- [useAuiEvent](#useauievent)
+- [Another React root or plain code](#another-react-root-or-plain-code)
 
-```tsx
-import { useAui } from "@assistant-ui/react";
+## Scopes
 
-function Controls() {
-  const aui = useAui();
+A scope is a named part of the state with its own actions. A component sees the scopes of everything it renders inside.
 
-  const thread = aui.thread;                    // scope accessors are properties as of 0.15
-  thread.append({ role: "user", content: [{ type: "text", text: "Hi" }] });
-  thread.cancelRun();
-  thread.startRun({ parentId: null });
+| Scope | Available | State you read most | Actions |
+| --- | --- | --- | --- |
+| `threads` | Everywhere | `mainThreadId`, `newThreadId`, `threadIds`, `archivedThreadIds`, `threadItems`, `isLoading`, `hasMore` | `switchToThread(id)`, `switchToNewThread()`, `item(selector)`, `reload()`, `loadMore()` |
+| `threadListItem` | Everywhere (the open thread), and per row of a thread list | `id`, `remoteId`, `title`, `status`, `isRunning`, `custom` | `switchTo()`, `rename(title)`, `archive()`, `unarchive()`, `delete()`, `initialize()` |
+| `thread` | Everywhere | `messages`, `isRunning`, `runState`, `isEmpty`, `isLoading`, `capabilities`, `suggestions`, `tasks` | `append(message)`, `cancelRun()`, `startRun(config)`, `message(selector)`, `composer()`, `export()`, `import(data)`, `reset()` |
+| `composer` | Everywhere (the main input), and per message (its edit input) | `text`, `attachments`, `isEmpty`, `canSend`, `canCancel`, `queue`, `quote`, `dictation` | `setText(text)`, `send()`, `cancel()`, `addAttachment(file)`, `setRunConfig(config)`, `reset()` |
+| `message` | Inside `ThreadPrimitive.Messages` | `id`, `role`, `parts`, `status`, `isLast`, `branchNumber`, `branchCount`, `isCopied`, `isHovering`, `metadata` | `reload()`, `switchToBranch({ position })`, `submitFeedback({ type })`, `getCopyText()`, `part(selector)`, `composer()`, `delete()` |
+| `part` | Inside `MessagePrimitive.Parts` or `GroupedParts` | `type`, `status`, and the fields of that part type | `addToolResult(result)`, `respondToToolApproval(response)`, `resumeToolCall(payload)` |
+| `attachment` | Inside the `Attachments` primitives of a composer or message | `name`, `type`, `contentType`, `status` | `remove()` |
+| `suggestions`, `suggestion` | Everywhere, and inside `ThreadPrimitive.Suggestions` | `suggestions`; `title`, `label`, `prompt` | `suggestions.suggestion({ index })` |
+| `queueItem` | Inside `ComposerPrimitive.Queue` | `parts` | `move(placement)`, `remove()` |
+| `tools`, `modelContext` | Everywhere | `toolUIs`; `toolNames`, `modelName` | `modelContext.register(provider)` |
 
-  const message = thread.message({ index: 0 }); // selector object, not a bare index
-  message.reload();
-  message.composer().beginEdit();
-
-  const threads = aui.threads;
-  threads.switchToThread(threadId);
-  threads.switchToNewThread();
-
-  const state = thread.getState();               // state snapshots come from a scope
-}
-```
-
-There is no `aui.getState()`. The client exposes the scope accessors plus `subscribe(listener)` and `on(selector, callback)`; read state through `aui.<scope>.getState()` or, in React, `useAuiState`.
+Every scope also has `getState()`. The exact shapes are in the types of `AssistantState` and `AssistantClient`.
 
 ## useAuiState
 
-Subscribe to a slice of `AssistantState` with a selector. The selector runs on every store update, and its return value is compared with `Object.is`; the component re-renders only when the selected value changes.
-
-```tsx
+```tsx title="components/thread-facts.tsx"
 import { useAuiState } from "@assistant-ui/react";
+import { useMemo } from "react";
 
-function MessageCount() {
-  const messages = useAuiState((s) => s.thread.messages);   // stable array reference
-  return <div>{messages.length} messages</div>;
-}
+export function ThreadFacts() {
+  const isRunning = useAuiState((s) => s.thread.isRunning);
+  const lastRole = useAuiState((s) => s.thread.messages.at(-1)?.role);
+  const canSend = useAuiState((s) => !s.thread.isRunning && s.composer.canSend);
 
-function RunningIndicator() {
-  const isRunning = useAuiState((s) => s.thread.isRunning); // primitive
-  return isRunning ? <Spinner /> : null;
+  const messages = useAuiState((s) => s.thread.messages);
+  const questions = useMemo(
+    () => messages.filter((message) => message.role === "user"),
+    [messages],
+  );
+
+  return (
+    <p>
+      {questions.length} questions, last from {lastRole ?? "nobody"},{" "}
+      {isRunning ? "running" : canSend ? "ready to send" : "idle"}
+    </p>
+  );
 }
 ```
 
-Two return shapes are unsupported and either throw or silently misbehave:
+The result is compared with `Object.is`, and the component re-renders when it differs.
 
-- **The whole state object.** `useAuiState((s) => s)` throws at runtime; select a specific field, or compose multiple `useAuiState` calls.
-- **A new object or array literal**, including spreading a scope into one (`{ ...s.thread }`). Every call constructs a new reference, so `Object.is` never matches and the component re-renders on every store update regardless of whether the values it cares about changed.
+- **Allowed results:** a primitive, a boolean over several fields, or a value the store already holds, such as `s.thread.messages`, `s.message.metadata` or `s.threadListItem.custom`. Stored references change only when their content changes.
+- **Not allowed:** an object or array built in the selector. `{ a, b }`, `[a, b]`, spreads, `filter`, `map` and `?? []` all return something new on each call and end in "Maximum update depth exceeded". For a default, select first and fall back outside: `useAuiState((s) => s.optional.message?.parts) ?? EMPTY`.
+- **Not allowed:** returning the whole state (`(s) => s`), which throws.
+- **Select narrowly.** `s.thread` works, but re-renders on every streamed token and keystroke. Take the field you use.
+- Read every changing value from `s`. A selector may use props and other render values, but one that closes over a ref or a module variable does not re-run when that changes.
+
+`AuiIf` renders children for a condition over the same state:
 
 ```tsx
-// Wrong: a fresh object every call, re-renders on every store update
-const { messages, isRunning } = useAuiState((s) => ({
-  messages: s.thread.messages,
-  isRunning: s.thread.isRunning,
-}));
+import { AuiIf } from "@assistant-ui/react";
 
-// Correct: one primitive or stable reference per call
-const messages = useAuiState((s) => s.thread.messages);
-const isRunning = useAuiState((s) => s.thread.isRunning);
+const EmptyHint = () => (
+  <AuiIf condition={(s) => s.thread.isEmpty}>
+    <p>Ask anything about your orders.</p>
+  </AuiIf>
+);
 ```
 
-When you need several values together in one component, call `useAuiState` once per value rather than bundling them into one selector's return.
+## useAui
+
+```tsx title="components/message-tools.tsx"
+import { useAui } from "@assistant-ui/react";
+
+export function MessageTools() {
+  const aui = useAui();
+
+  const quoteInReply = () => {
+    const text = aui.message.getCopyText();
+    const input = aui.thread.composer();
+    input.setText(`> ${text}\n\n${input.getState().text}`);
+  };
+
+  return (
+    <>
+      <button onClick={() => aui.message.reload()}>Try again</button>
+      <button onClick={quoteInReply}>Quote</button>
+    </>
+  );
+}
+```
+
+- Use each scope as a property at the moment you need it: `aui.message.reload()`. Do not destructure actions out of `aui`.
+- `aui` keeps its identity while values change and gets a new one on structural changes such as a thread switch, so it is a correct and cheap effect dependency.
+- `getState()` in a handler or effect returns the current snapshot. In render it goes stale; use `useAuiState` there.
+- Reach an item you are not inside with a selector: `aui.thread.message({ id })` or `({ index })`, `aui.message.part({ toolCallId })`, `aui.threads.item({ id })`. An id that does not exist throws.
+- Thread and list actions are typed as `void`. When you need to know that a switch or rename finished, watch the state, or call the runtime object, see [runtime-concepts](./runtime-concepts.md#runtime-object-and-client).
+
+## Scopes that may be missing
+
+Reading `s.message` or calling `aui.message` outside a message throws. A component that renders both inside and outside uses the optional view, where a missing scope is `undefined`:
+
+```tsx
+import { useAui, useAuiState } from "@assistant-ui/react";
+
+export function CopyLatest() {
+  const aui = useAui();
+  const role = useAuiState((s) => s.optional.message?.role);
+
+  return (
+    <button
+      onClick={() => {
+        const message =
+          aui.optional.message ?? aui.thread.message({ index: 0 });
+        void navigator.clipboard.writeText(message.getCopyText());
+      }}
+    >
+      {role ? "Copy this message" : "Copy the first message"}
+    </button>
+  );
+}
+```
+
+The accessors are proxies and always truthy, so `if (aui.message)` is always true. `aui.message.source` is `null` for a missing scope, which is the same check spelled out.
+
+## Which thread, which message
+
+- `s.threadListItem.id` identifies the thread for keys and comparisons in this session, and matches `s.threads.mainThreadId` for the open one. A thread started here has a generated local id for as long as the page lives.
+- `s.threadListItem.remoteId` is the id in your backend. It is `undefined` until the thread is created there. Put this one in URLs and requests.
+- `aui.threadListItem.initialize()` creates the thread if needed and resolves to `{ remoteId, externalId }`. Await it before a request that needs the id.
+- Inside a thread list row, `threadListItem` is that row. Elsewhere it is the open thread. `s.threads.mainThreadId` is always the open thread.
+- `s.message.id` identifies the message, `s.message.index` its position in the visible branch.
 
 ## useAuiEvent
 
-Listen to runtime events for the component's lifetime. The subscription re-establishes when the scope or event name changes; the callback runs through an effect-event shim, so the latest closure fires without a memoized reference.
-
-```tsx
+```tsx title="components/chat-telemetry.tsx"
 import { useAuiEvent } from "@assistant-ui/react";
 
-function Analytics() {
-  useAuiEvent("composer.send", (event) => {
-    analytics.track("message_sent", { threadId: event.threadId, messageId: event.messageId });
+export function ChatTelemetry() {
+  useAuiEvent("composer.send", ({ threadId, chars }) => {
+    console.log("sent", { threadId, chars });
   });
+
+  useAuiEvent({ scope: "*", event: "thread.runEnd" }, ({ threadId }) => {
+    console.log("finished, open or not", threadId);
+  });
+
   return null;
 }
 ```
 
-Nearly every event is deprecated as state-derivable: prefer observing the equivalent state with `useAuiState`, which is correct on first render and on replay in a way an event handler is not.
+The latest callback always runs, so it needs no `useCallback`. Events are delivered just after the change, not during it.
 
-| Event | Payload | Status |
-|-------|---------|--------|
-| `threads.selectionChanged` | `{ threadId, previousThreadId }` | Current: fires once per main-thread switch. Does not fire for the initially selected thread on mount |
-| `thread.modelContextUpdate` | `{ threadId }` | Current: model context lives in a provider, so there is no state equivalent |
-| `composer.attachmentAddError` | `{ reason, message, error? }` | Current: `reason` is `"no-adapter"` \| `"not-accepted"` \| `"adapter-error"` |
-| `composer.send` | `{ threadId, messageId? }` | Deprecated: observe composer `text` clearing |
-| `composer.attachmentAdd` | `{ threadId, messageId? }` | Deprecated: observe composer `attachments` |
-| `thread.runStart` | `{ threadId }` | Deprecated: observe `s.thread.isRunning` flipping to `true` |
-| `thread.runEnd` | `{ threadId }` | Deprecated: observe `s.thread.isRunning` flipping to `false` |
-| `thread.initialize` | `{ threadId }` | Deprecated: observe `s.thread.messages` becoming non-empty |
-| `threadListItem.switchedTo` | `{ threadId }` | Deprecated: use `threads.selectionChanged`, its `threadId` is the newly selected thread |
-| `threadListItem.switchedAway` | `{ threadId }` | Deprecated: use `threads.selectionChanged`, its `previousThreadId` is the thread switched away from |
+A plain name listens to the instance of that scope around the component. `"thread.runEnd"` in a header therefore reports the open thread only, and `"message.copied"` outside a message throws. `{ scope: "*", event }` listens to every instance; `{ scope: "thread", event: "message.copied" }` to every message of the thread. The event name `"*"` receives everything as `{ event, payload }`.
 
-The deprecated pair is scope-filtered (it only fires inside the matching per-item `threadListItem` scope); `threads.selectionChanged` resolves against the shared `threads` scope, so every listener fires on every switch. Filter by id to reproduce the old per-item behavior.
+| Event | Payload besides `threadId` |
+| --- | --- |
+| `threads.selectionChanged` | `previousThreadId`. Not fired for the thread selected on mount, but fired when a deep-linked thread replaces the initial empty one. |
+| `thread.runStart`, `thread.runEnd`, `thread.cancelRun` | |
+| `thread.initialize` | Fires before the first message or run of a new thread, and when the messages of a saved thread load. Do not count new threads with it. |
+| `thread.toolApprovalAnswered` | `messageId`, `toolCallId`, `toolName`, `approved` |
+| `thread.historyWriteError` | `operation`, `messageIds`, `message`. A `LocalRuntime` history write failed. |
+| `thread.voiceStarted`, `thread.modelContextUpdate` | |
+| `composer.send` | `chars`, `attachments`, `suggestion`, and `messageId` for an edit |
+| `composer.textChange` | `text`, `origin` (`user`, `recall`, `send`, `return`, `reset`, `external`), `messageId` for an edit |
+| `composer.attachmentAdd`, `composer.attachmentAddError` | `contentType`; the error also has `reason` and `message` |
+| `composer.cancel` | |
+| `message.reload`, `message.branchSwitched`, `message.copied`, `message.speak`, `message.error` | `messageId` |
 
-## State shape
+Render from state and use events for side effects: a badge reads `isRunning`, a toast listens to `thread.runEnd`.
 
-`AssistantState` is the union of every registered scope's state, plus an `optional` view of the same scopes:
+## Another React root or plain code
 
-```typescript
-type AssistantState = ScopeStates & {
-  readonly optional: { readonly [K in keyof ScopeStates]: ScopeStates[K] | undefined };
+A devtools panel, a portal in another root or an analytics module cannot call `useAui`. Publish what they need from a component under the provider.
+
+```tsx title="components/publish-run-state.tsx"
+import { useAui } from "@assistant-ui/react";
+import { useEffect } from "react";
+
+let isRunning = false;
+const listeners = new Set<() => void>();
+
+export const runState = {
+  getSnapshot: () => isRunning,
+  subscribe: (listener: () => void) => {
+    listeners.add(listener);
+    return () => void listeners.delete(listener);
+  },
 };
-```
 
-Registered scopes: `threads`, `threadListItem`, `thread`, `message`, `part`, `chainOfThought`, `composer`, `attachment`, `modelContext`, `suggestions`, `suggestion`, `queueItem`, plus `tools` from the React layer. `on`, `optional`, and `subscribe` are reserved names and cannot be scopes.
-
-```typescript
-// s.thread
-{
-  isEmpty: boolean;
-  isDisabled: boolean;
-  isLoading: boolean;
-  isRunning: boolean;
-  capabilities: RuntimeCapabilities;
-  messages: readonly MessageState[];
-  suggestions: readonly ThreadSuggestion[];
-  extras: unknown;
-  speech: SpeechState | undefined;
-  voice: VoiceSessionState | undefined;
-  modelContext: ModelContext;
-  composer: ComposerState;
-}
-
-// s.threads
-{
-  mainThreadId: string;
-  newThreadId: string | null;
-  isLoading: boolean;
-  isLoadingMore: boolean;
-  hasMore: boolean;
-  threadIds: readonly string[];
-  archivedThreadIds: readonly string[];
-  threadItems: readonly ThreadListItemState[];
-}
-
-// s.composer (thread composer or edit composer, depending on scope)
-{
-  text: string;
-  role: MessageRole;
-  attachments: readonly Attachment[];
-  runConfig: RunConfig;
-  isEditing: boolean;
-  canCancel: boolean;
-  canSend: boolean;
-  attachmentAccept: string;
-  isEmpty: boolean;
-  type: "thread" | "edit";
-  dictation: DictationState | undefined;
-  quote: QuoteInfo | undefined;
-  queue: readonly QueueItemState[];
-}
-
-// s.message = ThreadMessage & { ... }
-{
-  parentId: string | null;
-  isLast: boolean;
-  index: number;
-  branchNumber: number;
-  branchCount: number;
-  composer: ComposerState;   // the edit composer
-  parts: readonly PartState[];
-  isCopied: boolean;
-  isHovering: boolean;
-  speech: SpeechState | undefined;
+export function PublishRunState() {
+  const aui = useAui();
+  useEffect(() => {
+    const publish = () => {
+      const next = aui.thread.getState().isRunning;
+      if (next === isRunning) return;
+      isRunning = next;
+      for (const listener of listeners) listener();
+    };
+    publish();
+    return aui.subscribe(publish);
+  }, [aui]);
+  return null;
 }
 ```
 
-## Optional scope reads
-
-`s.optional.<scope>` yields `undefined` rather than throwing when the scope is not mounted. Use it in a component that renders both inside and outside a scope:
-
-```tsx
-const partType = useAuiState((s) => s.optional.part?.type);
-const inThread = useAuiState((s) => s.optional.thread != null);
-```
-
-Imperatively, the equivalent guard is `aui.<scope>.source != null`.
-
-## Removed legacy hooks
-
-The v0.12-era context hooks were removed in 0.15. They no longer exist as exports; importing one is a build error, not a deprecation warning.
-
-| Removed | Replacement |
-|---------|-------------|
-| `useAssistantRuntime()` | `useAui()` |
-| `useThreadList(selector)` | `useAuiState((s) => s.threads)` |
-| `useThreadRuntime()` | `useAui().thread` |
-| `useThread(selector)` | `useAuiState((s) => s.thread)` |
-| `useThreadComposer(selector)` | `useAuiState((s) => s.thread.composer)` |
-| `useThreadModelContext(selector)` | `useAuiState((s) => s.thread.modelContext)` |
-| `useMessageRuntime()` | `useAui().message` |
-| `useMessage(selector)` | `useAuiState((s) => s.message)` |
-| `useEditComposer(selector)` | `useAuiState((s) => s.message.composer)` |
-| `useComposerRuntime()` | `useAui().composer` |
-| `useComposer(selector)` | `useAuiState((s) => s.composer)` |
-| `useMessagePartRuntime()` | `useAui().part` |
-| `useMessagePart(selector)` | `useAuiState((s) => s.part)` |
-| `useAttachmentRuntime()` | `useAui().attachment` |
-| `useAttachment(selector)` | `useAuiState((s) => s.attachment)` |
-| `useThreadListItemRuntime()` | `useAui().threadListItem` |
-| `useThreadListItem(selector)` | `useAuiState((s) => s.threadListItem)` |
-
-The attachment variants (`useThreadComposerAttachment(Runtime)`, `useEditComposerAttachment(Runtime)`, `useMessageAttachment(Runtime)`) were removed with them; use `useAui().attachment` / `useAuiState((s) => s.attachment)`.
-
-`useThreadMessages` was removed earlier and has no current export; use `useAuiState((s) => s.thread.messages)`, or `unstable_useThreadMessageIds()` when you only need ids and want to avoid re-rendering on content changes.
-
-Still present but deprecated: `useMessagePartText`, `useMessagePartReasoning`, `useMessagePartSource`, `useMessagePartImage`, `useMessagePartFile`, `useMessagePartData`. Replace them by selecting and narrowing `s.part`. The primitive `If` components (`ThreadPrimitive.If`, `MessagePrimitive.If`, `ThreadPrimitive.Empty`) are likewise deprecated in favor of `AuiIf`.
-
-## Context requirements
-
-```tsx
-// Work anywhere inside AssistantRuntimeProvider
-useAui();
-useAuiState(selector);
-useAuiEvent(event, callback);
-
-// Scopes that require a surrounding provider before they resolve:
-//   s.message / aui.message        inside ThreadPrimitive.Messages
-//   s.part / aui.part              inside MessagePrimitive.Parts
-//   s.attachment / aui.attachment  inside a ComposerPrimitive.Attachments or
-//                                  MessagePrimitive.Attachments render function
-//   s.threadListItem               inside ThreadListPrimitive.Items
-```
-
-Reading one of those outside its provider throws. Use `s.optional.<scope>` or `aui.<scope>.source != null` when the component can render in both places.
-
-## Performance tips
-
-Select the narrowest value, memoize derived data, and split components so each subscribes only to what it renders:
-
-```tsx
-// Re-renders on every state change
-const state = useAuiState((s) => s);
-
-// Only re-renders when the message count changes
-const count = useAuiState((s) => s.thread.messages.length);
-```
-
-```tsx
-function MessageList() {
-  const messages = useAuiState((s) => s.thread.messages);
-  const userMessages = useMemo(() => messages.filter((m) => m.role === "user"), [messages]);
-  return <div>{userMessages.length} user messages</div>;
-}
-```
-
-```tsx
-// Each subscribes independently; a change to one does not re-render the other
-function Chat() {
-  return (
-    <div>
-      <MessageList />
-      <RunningIndicator />
-    </div>
-  );
-}
-function RunningIndicator() {
-  const isRunning = useAuiState((s) => s.thread.isRunning);
-  return isRunning ? <Spinner /> : null;
-}
-```
-
-## Direct subscription
-
-`subscribe` and `on` live on the client itself, not on the scope accessors. Read the scope's state inside the callback:
-
-```tsx
-const aui = useAui();
-
-useEffect(() => {
-  const unsubscribe = aui.subscribe(() => {
-    console.log("State changed:", aui.thread.getState());
-  });
-  return unsubscribe;
-}, [aui]);
-```
-
-`aui.on(selector, callback)` is the imperative form of `useAuiEvent`; both take the same event selectors and return an unsubscribe function.
+The other root reads it with `useSyncExternalStore(runState.subscribe, runState.getSnapshot, () => false)`. Publish primitives or cached objects, since a snapshot built anew on every call loops.

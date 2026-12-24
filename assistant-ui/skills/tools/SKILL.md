@@ -1,41 +1,47 @@
 ---
 name: tools
-description: "Defines model-callable tools and renders their calls in assistant-ui. The authoring model: a \"use generative\" file whose default export is defineToolkit({...}), compiled by withAui from @assistant-ui/next, aui() from @assistant-ui/vite, or withAui from @assistant-ui/metro, mounted with AuiConfig({ tools: Tools({ toolkit }) }), and exposed to the model with new AISDKToolkit({ toolkit }).tools({ frontend }). Covers the tool kinds (backend, \"use client\" frontend, humanTool(), providerTool(), externalTool(), stubTool(), defineMcpToolkit()), render and display, ToolCallMessagePartProps, approval gates, MCP servers, MCP Apps, WebMCP, and sub-agent messages. Reach for it when a tool is never called, a tool UI does not render, a frontend result never reaches the model, humanTool() throws at runtime, or an approval gate cannot be answered. For model-composed UI use generative-ui, for MCP servers users add in the browser use react-mcp, and for the styled ToolFallback and ToolGroup use elements."
+description: "Defines tools the model can call in assistant-ui and renders their calls. Use when writing a \"use generative\" toolkit (defineToolkit, humanTool, stubTool, externalTool, providerTool), adding its build plugin, wiring AISDKToolkit or frontendTools into a route, building a tool UI, asking the user to approve or answer, connecting server-side MCP servers, MCP Apps or WebMCP, or showing sub-agent messages; also when a tool is never called, the chat stops after a tool, or a call renders nothing. For UI the model composes use generative-ui; for MCP servers end users add in the browser use react-mcp."
 license: MIT
 ---
 
-# assistant-ui Tools
+# Tools
 
-**Always consult [assistant-ui.com/llms.txt](https://www.assistant-ui.com/llms.txt) for the latest API.**
+A toolkit is a named map of tools: each key is the name the model sees, and each entry holds the schema, the executor and the renderer. You write it once in a `"use generative"` file, and a build plugin splits it into a server build and a client build.
 
-A tool is a named capability the model can call. In assistant-ui you declare tools in a toolkit, a map whose keys are the tool names the model sees and whose values carry the schema, the executor, and the renderer. The supported authoring path is a `"use generative"` file compiled by a build plugin, which splits one file into a server build (schema plus backend executors) and a client build (schema plus renderers plus browser executors).
+Written for the 0.16 release line. If the project has other versions installed, trust the types in its node_modules, then the docs: add .mdx to any docs URL for Markdown, or start at [llms.txt](https://www.assistant-ui.com/llms.txt).
 
-## References
+## Pick the tool kind
 
-- [./references/toolkits.md](./references/toolkits.md) -- authoring a toolkit end to end: kinds, renderers, `toModelOutput`, `providerOptions`, stubs, splitting and merging files, `backendless`
-- [./references/tool-ui.md](./references/tool-ui.md) -- rendering states, `useToolArgsStatus`, deferred rendering, streaming args, `ToolFallback` and `ToolGroup`
-- [./references/human-in-loop.md](./references/human-in-loop.md) -- human tools, `human()` interrupts, and the full approval gate surface
-- [./references/mcp-server.md](./references/mcp-server.md) -- server-side MCP servers and `defineMcpToolkit`
-- [./references/mcp-apps.md](./references/mcp-apps.md) -- rendering MCP App `ui://` widgets with `McpAppRenderer`
-- [./references/webmcp.md](./references/webmcp.md) -- publishing frontend tools to the browser agent with `unstable_useWebMcpProvider`
-- [./references/multi-agent.md](./references/multi-agent.md) -- sub-agent conversations inside a tool call
-- [./references/legacy-component-apis.md](./references/legacy-component-apis.md) -- the deprecated `makeAssistantTool` family and how to migrate off it
+The compiler reads the kind from `execute` and writes `type` itself. Never write `type` in a `"use generative"` file.
 
-## The authoring model
+| The tool | `execute` | Runs |
+| --- | --- | --- |
+| queries a database or uses a secret | a plain function | in your route |
+| uses browser APIs or client stores | a function whose body starts with `"use client"` | in the browser |
+| changes React component state | `stubTool()`, plus `useAuiToolOverrides` in the component | in the browser |
+| needs an answer that only the user has | `humanTool()` | in `render`, which calls `addResult` |
+| is hosted by the model provider, such as web search | `providerTool({ providerId, args })` | at the provider |
+| is already defined by another backend, graph or MCP server | `externalTool()`, for its renderer only | elsewhere |
+
+For the tools of an MCP server you choose, use `defineMcpToolkit` in [mcp-server.md](./references/mcp-server.md). An action the server performs but the user must allow is a backend tool with an approval gate, not a human tool: see [human-in-loop.md](./references/human-in-loop.md).
+
+## Set up a toolkit
+
+This is the complete path for Next.js with the AI SDK. The Vite, Expo and no-backend variants are in [toolkits.md](./references/toolkits.md).
 
 ### 1. Add the build plugin
 
-The directive does nothing without a compiler.
+```bash
+npm install @assistant-ui/next
+```
 
 ```ts title="next.config.ts"
 import { withAui } from "@assistant-ui/next";
 
-export default withAui({
-  /* your Next config */
-});
+export default withAui({});
 ```
 
-Vite and TanStack Start add `aui()` from `@assistant-ui/vite` to `plugins` instead; Expo and bare React Native wrap the Metro config with `withAui` from `@assistant-ui/metro`. All three take an `aui` options object, documented in [toolkits.md](./references/toolkits.md).
+Pass your existing Next config to `withAui` and restart the dev server.
 
 ### 2. Write the toolkit
 
@@ -44,216 +50,176 @@ Vite and TanStack Start add `aui()` from `@assistant-ui/vite` to `plugins` inste
 
 import { defineToolkit } from "@assistant-ui/react";
 import { z } from "zod";
+import { findOrder } from "@/lib/orders";
+import { OrderCard } from "./order-card";
 
 export default defineToolkit({
-  get_weather: {
-    description: "Get current weather for a location.",
-    parameters: z.object({
-      location: z.string().describe("City name or zip code"),
-      unit: z.enum(["celsius", "fahrenheit"]).default("celsius"),
-    }),
-    execute: async ({ location, unit }) => {
+  get_order: {
+    description: "Look up an order by its id.",
+    parameters: z.object({ orderId: z.string() }),
+    execute: async ({ orderId }) => findOrder(orderId),
+    render: OrderCard,
+  },
+  copy_to_clipboard: {
+    description: "Copy text to the user's clipboard.",
+    parameters: z.object({ text: z.string() }),
+    execute: async ({ text }) => {
       "use client";
-      return fetchWeatherAPI(location, unit);
+      await navigator.clipboard.writeText(text);
+      return { copied: true };
     },
-    render: ({ args, result }) =>
-      result ? (
-        <div>
-          {result.temperature} {args.unit}
-        </div>
-      ) : (
-        <div>Fetching weather for {args.location}</div>
-      ),
+    renderText: {
+      running: "Copying",
+      complete: ({ result }) => (result?.copied ? "Copied" : "Could not copy"),
+    },
   },
 });
 ```
 
-### 3. Mount it on the client
+```tsx title="app/order-card.tsx"
+import type { ToolCallMessagePartComponent } from "@assistant-ui/react";
 
-```tsx title="app/MyRuntimeProvider.tsx"
+type Order = { id: string; status: string };
+
+export const OrderCard: ToolCallMessagePartComponent<
+  { orderId: string },
+  Order
+> = ({ args, result, status, isError }) => {
+  if (status.type === "incomplete" || isError) return <p>Lookup failed</p>;
+  if (!result) return <p>Looking up {args.orderId ?? "the order"}</p>;
+  return (
+    <p>
+      Order {result.id}: {result.status}
+    </p>
+  );
+};
+```
+
+### 3. Mount it
+
+```tsx title="app/assistant.tsx"
 "use client";
 
-import { AssistantRuntimeProvider, AuiConfig, Tools } from "@assistant-ui/react";
+import {
+  AssistantRuntimeProvider,
+  AuiConfig,
+  Tools,
+} from "@assistant-ui/react";
 import { useChatRuntime } from "@assistant-ui/ai-sdk";
+import { lastAssistantMessageIsCompleteWithToolCalls } from "ai";
+import { Thread } from "@/components/assistant-ui/elements/thread.aui";
 import toolkit from "./toolkit";
 
-export function MyRuntimeProvider({ children }: { children: React.ReactNode }) {
-  const runtime = useChatRuntime();
+export function Assistant() {
+  const runtime = useChatRuntime({
+    sendAutomaticallyWhen: lastAssistantMessageIsCompleteWithToolCalls,
+  });
   const config = AuiConfig({ tools: Tools({ toolkit }) });
+
   return (
     <AssistantRuntimeProvider runtime={runtime} config={config}>
-      {children}
+      <main className="h-dvh">
+        <Thread />
+      </main>
     </AssistantRuntimeProvider>
   );
 }
 ```
 
-To scope a toolkit to part of the tree instead, wrap that subtree in `<AuiProvider extends={aui} config={config}>` with `const aui = useAui()`. `useChatRuntime()` targets `/api/chat` by default.
+### 4. Give the model the tools
 
-### 4. Expose it to the model
-
-The same import resolves to the server build inside a route handler.
+In a route handler the same import resolves to the server build.
 
 ```ts title="app/api/chat/route.ts"
-import { AISDKToolkit } from "@assistant-ui/ai-sdk";
-import { streamText, convertToModelMessages } from "ai";
 import { openai } from "@ai-sdk/openai";
+import { AISDKToolkit, type FrontendTools } from "@assistant-ui/ai-sdk";
+import {
+  convertToModelMessages,
+  createUIMessageStreamResponse,
+  isStepCount,
+  streamText,
+  toUIMessageStream,
+  type UIMessage,
+} from "ai";
 import toolkit from "../../toolkit";
 
 const aiToolkit = new AISDKToolkit({ toolkit });
 
 export async function POST(req: Request) {
-  const { messages, system, tools } = await req.json();
+  const {
+    messages,
+    system,
+    tools,
+  }: { messages: UIMessage[]; system?: string; tools?: FrontendTools } =
+    await req.json();
+
+  const aiSDKTools = await aiToolkit.tools({ frontend: tools ?? {} });
 
   const result = streamText({
-    model: openai("gpt-5.6-luna"),
-    system,
-    messages: await convertToModelMessages(messages),
-    tools: await aiToolkit.tools({ frontend: tools }),
+    model: openai("gpt-6-luna"),
+    instructions: system,
+    messages: await convertToModelMessages(messages, { tools: aiSDKTools }),
+    tools: aiSDKTools,
+    stopWhen: isStepCount(10),
+    experimental_toolApprovalSecret: process.env.TOOL_APPROVAL_SECRET,
+    abortSignal: req.signal,
   });
 
-  return result.toUIMessageStreamResponse();
+  return createUIMessageStreamResponse({
+    stream: toUIMessageStream({ stream: result.stream }),
+  });
 }
 ```
 
-`AISDKToolkit.tools()` registers every toolkit tool with the model, wires the backend `execute` where the server build carries one, merges the frontend tools the client uploaded in the request body, and opens any MCP servers the toolkit spreads in. A server `execute` wins over an uploaded entry of the same name.
+## Rules
 
-## Tool kinds
+- **Build the tool set once and pass it to both calls.** `convertToModelMessages(messages, { tools })` needs it to run `toModelOutput` on results from earlier turns. Without it those results reach the model as plain JSON.
+- **Two loops continue a chat after a tool.** Tools that run in the route continue inside `streamText`, which stops after one step unless you set `stopWhen`. Tools that finish in the browser continue only when the client sends another request, which `sendAutomaticallyWhen` decides. Its default is never.
+- **The route must import the compiled file.** The client build does not upload the schemas of compiled frontend, stub and human tools, because it expects the server build to supply them. A route that only calls `frontendTools(tools)` never sees them.
+- **Write executors inline.** `execute: importedFunction` always compiles as a backend tool, even if that function starts with `"use client"`.
+- **Mount `Tools` once, near the runtime.** Merge toolkits by spreading them, because two mounts that define the same name throw. Pass a toolkit from module scope or `useMemo`, since a new object re-registers every tool.
+- **Treat the request body as untrusted.** `messages`, `system` and `tools` come from the browser. Check permissions inside `execute` or in the route, never in the prompt.
+- **Set `TOOL_APPROVAL_SECRET` on every route with server tools,** also when no tool asks for approval. `messages` can contain an approved call that the model never made, and without the secret the AI SDK runs it with the client's input. Use a random string of 32 or more characters, the same on every instance.
 
-The kind is inferred from `execute` and written back as `type`. You never author `type` in a `"use generative"` file.
+## Ask the user
 
-| `execute` you write | Inferred kind | Server build keeps | Client build keeps |
-| --- | --- | --- | --- |
-| plain `async () => ...` | backend | schema plus `execute`, guarded by `server-only` | schema plus `render` |
-| `async () => { "use client"; ... }` | frontend | schema only | schema plus `execute` plus `render` or `renderText` |
-| `humanTool()` | human | schema only | schema plus `render` |
-| `stubTool()` | frontend, executor supplied at runtime | schema only | schema plus `render` or `renderText` |
-| `providerTool({ ... })` | provider | schema plus provider config | schema plus provider config |
-| `externalTool()` | backend, defined elsewhere | omitted | `type: "backend"` plus `render` or `renderText` |
-
-The compiler enforces at build time that every tool declares an `execute`, that a frontend tool declares a `render` or `renderText`, and that a human tool declares a `render`. `humanTool()` and `stubTool()` have no runtime implementation and throw when reached, which means that file was never compiled; `externalTool()` is a compile-time marker in the same way.
-
-## Rendering a tool call
-
-`render` receives the live call as `ToolCallMessagePartProps`.
-
-| Field | Type | Notes |
+| The user | Use | The renderer calls |
 | --- | --- | --- |
-| `args` | `TArgs` | Parsed arguments, partial while streaming |
-| `argsText` | `string` | Raw, possibly partial JSON |
-| `result` | `TResult \| undefined` | Present once the call has a result |
-| `isError` | `boolean \| undefined` | Whether the result represents a failure |
-| `status` | `ToolCallMessagePartStatus` | `running`, `complete`, `incomplete` with a `reason`, or `requires-action` with `reason: "tool-calls" \| "interrupt"` |
-| `toolName`, `toolCallId` | `string` | Model-visible name and the stable id of this invocation |
-| `timing` | `ToolCallTiming \| undefined` | Wall clock start and completion, when tracked |
-| `interrupt` | `{ type: "human"; payload: unknown } \| undefined` | A paused `human()` request from a frontend executor |
-| `approval` | object `\| undefined` | Server-side gate: `id`, `approved?`, `options?`, `optionId?`, `resolution?` |
-| `addResult` | `(result) => void` | Completes a human tool from the UI |
-| `resume` | `(payload: unknown) => void` | Answers an `interrupt` |
-| `respondToApproval` | `(response: ToolApprovalResponse) => Promise<void>` | Answers an approval gate |
+| supplies the result (a date, a choice, a form) | `execute: humanTool()` | `addResult(result)` |
+| answers a question in the middle of browser code | `await human(payload)` in a frontend `execute` | `resume(value)` |
+| allows or denies something the server will do | `toolApproval` on `streamText` | `respondToApproval({ approved })` |
 
-For a one-line status instead of a component, set `renderText` with `running` and `complete` values, each a string or a function of `({ args, result })`. Set `display: "standalone"` on the entry to keep the UI outside the collapsed tool group. Tools with no renderer fall back to the `ToolFallback` element.
+An approval answer needs its own predicate, `lastAssistantMessageIsCompleteWithApprovalResponses`. [human-in-loop.md](./references/human-in-loop.md) has all three in full.
 
-## Approval gates
+## Gotchas
 
-Some runtimes pause on the server and emit an approval request the client must answer before the tool runs. The AI SDK v7 runtime emits one for every tool listed in the call-level `toolApproval` option.
+| Symptom | Cause and fix |
+| --- | --- |
+| `humanTool() has no runtime implementation`, or the same for `stubTool`, `externalTool`, `providerTool` | The file was not compiled. Add the plugin and make `"use generative"` the first statement |
+| The model never calls a frontend or human tool | The route does not import the toolkit through `AISDKToolkit`. With no backend of your own, compile with `backendless` |
+| The tool runs in the browser, then the chat stops | `sendAutomaticallyWhen` is not set |
+| A server tool runs, then the assistant says nothing | `stopWhen` is missing in the route |
+| The model keeps calling server tools past `isStepCount(n)` | `lastAssistantMessageIsCompleteWithToolCalls` also matches a server call that ended the last allowed step, so the client starts another request. Cap the requests per turn on the server |
+| `You tried to define a tool with the name X, but it already exists.` | Two `Tools` mounts or two override components define the same name |
+| The default card shows instead of your renderer | The key differs from the model-visible name (including an MCP `prefix`), or a nested `tools` scope hides the outer one |
+| `@assistant-ui/next/bundler-redirect is internal` | The app builds with webpack. The plugin needs Turbopack for plain imports |
 
-```tsx
-import { useState } from "react";
-import { defineToolkit, type ToolApprovalResponse } from "@assistant-ui/react";
+To see what is registered, read `useAuiState((s) => s.modelContext.toolNames)`.
 
-const toolkit = defineToolkit({
-  deploy: {
-    type: "backend",
-    render: ({ args, approval, respondToApproval, result }) => {
-      const [error, setError] = useState<string | null>(null);
+## References
 
-      const answer = async (response: ToolApprovalResponse) => {
-        setError(null);
-        try {
-          await respondToApproval(response);
-        } catch (failure) {
-          setError(failure instanceof Error ? failure.message : String(failure));
-        }
-      };
+- [toolkits.md](./references/toolkits.md): compile rules, every tool kind in code, multi-modal results, other bundlers, apps without a backend, compiler errors.
+- [tool-ui.md](./references/tool-ui.md): the renderer's props, statuses, streaming arguments, renderer order, renderers that need component state.
+- [human-in-loop.md](./references/human-in-loop.md): human tools, `human()` pauses, approval gates, options and questions.
+- [mcp-server.md](./references/mcp-server.md): giving the model tools from MCP servers you choose.
+- [mcp-apps.md](./references/mcp-apps.md): rendering an MCP tool's `ui://` widget in the thread.
+- [webmcp.md](./references/webmcp.md): publishing frontend tools to the user's browser agent.
+- [multi-agent.md](./references/multi-agent.md): showing a sub-agent's conversation inside its tool call.
 
-      if (approval?.approved === undefined) {
-        if (approval?.isAutomatic) return <p>Auto approved by policy</p>;
-        return (
-          <div>
-            <p>Approve deploy to {args.target}?</p>
-            <button onClick={() => void answer({ approved: true })}>Approve</button>
-            <button onClick={() => void answer({ approved: false, reason: "user denied" })}>
-              Deny
-            </button>
-            {error && <p role="alert">{error}</p>}
-          </div>
-        );
-      }
+## Related skills
 
-      if (approval?.approved === false) {
-        return <p>Denied{approval.reason ? `: ${approval.reason}` : ""}</p>;
-      }
-      return result === undefined ? <p>Approved, running</p> : <p>Deployed</p>;
-    },
-  },
-});
-```
-
-`approval.approved` has three states. `undefined` means the gate is open and is the only state in which `respondToApproval` is legal. `true` means the decision was recorded as allow and the server is producing the result. `false` means it was recorded as deny; the runtime records an error result and exposes `approval.reason`. `approval.isAutomatic` is `true` when a server-side policy granted the decision rather than the user, so render a badge instead of buttons.
-
-`respondToApproval` returns a promise that resolves once the runtime accepted the response and rejects when it could not be recorded, for example an expired gate or a refused answer. Await it before disabling the controls so a refused response leaves the request retryable. `toolApprovalAcceptsText(approval)` reports whether the request takes a free-form answer, on its own or alongside its options, so a renderer knows whether to offer a text field. The full option, question, and resolution surface is in [human-in-loop.md](./references/human-in-loop.md).
-
-## Human tools
-
-A human tool has no executor: the run pauses until the renderer supplies the result.
-
-```tsx
-select_date: {
-  description: "Ask the user to select a date.",
-  parameters: z.object({ prompt: z.string() }),
-  execute: humanTool(),
-  render: ({ args, result, addResult }) => {
-    if (result) return <p>Selected {result.date}</p>;
-    return <DatePicker prompt={args.prompt} onChange={(date) => addResult({ date })} />;
-  },
-},
-```
-
-Call `addResult` exactly once. Use a human tool when the user supplies the tool result itself, and an approval gate when the backend owns the action and only needs permission.
-
-## Common Gotchas
-
-**`humanTool()` or `stubTool()` throws at runtime**
-- The file was not processed by the compiler. Add the build plugin and keep `"use generative"` as the file's first line.
-
-**A tool UI never renders**
-- The toolkit key must match the model-visible tool name exactly, including any MCP `prefix`.
-- The toolkit must be mounted: `const config = AuiConfig({ tools: Tools({ toolkit }) })` passed as `config` on the provider. Pass a stable toolkit from module scope or `useMemo`.
-
-**The model never learns about a frontend or human tool**
-- The client build skips uploading those schemas because it assumes your backend imported the same file's server build. With no backend of yours, compile with `aui: { backendless: true }`.
-
-**A frontend tool result never reaches the model**
-- Configure the runtime with `sendAutomaticallyWhen: lastAssistantMessageIsCompleteWithToolCalls` from `ai`, and `lastAssistantMessageIsCompleteWithApprovalResponses` for approval gates.
-
-**`toModelOutput` is ignored on round-tripped results**
-- Pass the tool registry to `convertToModelMessages(messages, { tools })` as well as to `streamText`.
-
-**A build warning about tool names**
-- A duplicate name means two spread fragments define the same key and object spread keeps the later one; rename one entry. A tool that cannot be `makeTool()` came from an opaque factory call: write it as an inline object, or spread a compiler-visible `defineToolkit(...)` or `defineMcpToolkit(...)` fragment.
-
-**`respondToApproval` rejects**
-- It is legal only while `approval.approved` is `undefined`. A `text` answer to a request that declares neither `display: "text"` nor `allowFreeform` throws, as does an unknown `optionId`.
-
-**MCP connections pile up**
-- Keep the `AISDKToolkit` at module scope so clients pool across requests, and call `aiToolkit.close()` from `onFinish`.
-
-## Related Skills
-
-- [elements](../elements/SKILL.md) -- the styled `ToolFallback` and `ToolGroup` files and the rest of the catalog
-- [generative-ui](../generative-ui/SKILL.md) -- UI the model composes from a vocabulary you ship
-- [react-mcp](../react-mcp/SKILL.md) -- MCP servers the end user adds and authenticates in the browser
-- [runtime](../runtime/SKILL.md) -- `useChatRuntime` and the AI SDK route the toolkit plugs into
-- [copilots](../copilots/SKILL.md) -- interactables, the model-editable app state alternative to a stub tool
-- [update](../update/SKILL.md) -- migrating older tool code to toolkits
+- [react-mcp](../react-mcp/SKILL.md): MCP servers the end user adds and signs in to.
+- [generative-ui](../generative-ui/SKILL.md): UI the model composes from components you ship.
+- [copilots](../copilots/SKILL.md): app state that the model can read and edit without a hand-written tool.
+- [elements](../elements/SKILL.md): `ToolFallback`, `ToolGroup`, `ApprovalCard` and other ready-made cards.
+- [update](../update/SKILL.md): moving code that uses `makeAssistantTool` or `useAssistantToolUI` to a toolkit.

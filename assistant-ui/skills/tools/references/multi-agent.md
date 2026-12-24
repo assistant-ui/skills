@@ -1,112 +1,209 @@
-# Multi-agent tool calls
+# Sub-agents in a tool call
 
-In an orchestrator architecture a main agent invokes sub-agents through tool calls, and each sub-agent produces its own conversation. When a tool call carries a `messages` field, `ToolCallMessagePart.messages`, that field is the sub-agent's history; `MessagePartPrimitive.Messages` reads it from the current tool-call part and renders it as a nested thread.
+When a main agent calls another agent as a tool, the sub-agent has its own conversation. assistant-ui renders that conversation inside the tool call, read-only, with the same message primitives and the same tool renderers as the main thread.
 
-Three properties follow: scope inheritance, so a toolkit registered at the top level also serves renderers inside sub-agent messages; recursion, so a nested tool call with its own `messages` uses the same primitive again; and read-only rendering, with no editing, branching, or composing inside the nested thread.
+The conversation comes from one of two places:
 
-To visualize a sub-agent's execution trace instead of its messages, meaning timing, span hierarchy, and waterfalls, use the [observability skill](../../observability/SKILL.md).
+| Runtime | Where the sub-agent's messages are | Render with |
+| --- | --- | --- |
+| AG-UI, LangChain (`react-langchain`), OpenCode | The runtime fills `part.messages` by itself | `MessagePartPrimitive.Messages` |
+| `useExternalStoreRuntime` | Your `convertMessage` sets `messages` on the tool-call part | `MessagePartPrimitive.Messages` |
+| Backends on `assistant-stream` | `new ToolResponse({ result, messages })` | `MessagePartPrimitive.Messages` |
+| AI SDK | Nowhere automatic. What the tool returns stays on `result` | `ReadonlyThreadProvider`, below |
+| LangGraph (`react-langgraph`), Google ADK | Not attached. Subgraph messages stream into the parent thread | the main thread |
 
-## Render the sub-agent conversation
+## Render part.messages
 
-```tsx
+```tsx title="app/sub-agent-toolkit.tsx"
+"use client";
+
 import {
   defineToolkit,
   MessagePartPrimitive,
+  MessagePrimitive,
 } from "@assistant-ui/react";
+import { MarkdownText } from "@/components/assistant-ui/elements/markdown-text";
 
-const toolkit = defineToolkit({
+export const toolkit = defineToolkit({
   invoke_researcher: {
     type: "backend",
+    display: "standalone",
     render: ({ status }) => (
-      <div>
-        <div>Researcher agent {status.type === "running" && "(working)"}</div>
+      <section>
+        <h4>Researcher{status.type === "running" && " (working)"}</h4>
         <MessagePartPrimitive.Messages>
-          {({ message }) =>
-            message.role === "user" ? <MyUserMessage /> : <MyAssistantMessage />
-          }
+          {() => (
+            <MessagePrimitive.Root>
+              <MessagePrimitive.Parts>
+                {({ part }) => {
+                  if (part.type === "text") return <MarkdownText />;
+                  if (part.type === "tool-call") return part.toolUI;
+                  return null;
+                }}
+              </MessagePrimitive.Parts>
+            </MessagePrimitive.Root>
+          )}
         </MessagePartPrimitive.Messages>
-      </div>
+      </section>
     ),
   },
 });
 ```
 
-Register the toolkit as usual with `const config = AuiConfig({ tools: Tools({ toolkit }) })` on the provider.
+Mount it with `Tools({ toolkit })` like any toolkit. In a `"use generative"` file write `execute: externalTool()` instead of `type`. The render function receives `{ message }`, so branch on `message.role` when user messages should look different.
 
-## Populate messages from the backend
+A sub-agent that calls `invoke_researcher` itself nests without extra code, because `part.toolUI` is this same renderer. In the installed `Thread` you can skip the renderer altogether: pass `TaskGroup` from the `task-card` element in `components`, and every unregistered call that carries `messages` becomes a card.
 
-**AI SDK.** Return the sub-agent history from the tool's `execute`, alongside whatever summary the model should read.
+## AI SDK
 
-```ts title="app/api/chat/route.ts"
-invoke_researcher: tool({
-  description: "Invoke the researcher sub-agent",
-  inputSchema: zodSchema(z.object({ query: z.string() })),
-  execute: async ({ query }) => {
-    const subAgentMessages = await runResearcherAgent(query);
-    return {
-      answer: subAgentMessages.at(-1)?.content,
-      messages: subAgentMessages,
-    };
-  },
-}),
-```
+Stream the sub-agent out of the tool as a growing `UIMessage`, and give the main model only its conclusion:
 
-**LangGraph.** A subgraph's messages land on `ToolCallMessagePart.messages` once you handle the subgraph events. Stream `updates` for them and `custom` for generative UI, and read the `namespace` argument to attribute events to a sub-agent: `onSubgraphValues`, `onSubgraphUpdates`, `onSubgraphError`, and the `metadata.namespace` on `onMessageChunk`.
-
-**AG-UI.** There is no `messages` field to populate. The backend emits `SUBAGENT_STARTED` naming the spawning call as `parentToolCallId`, tags every event that sub-agent produces with its `subagentRunId`, and closes with `SUBAGENT_FINISHED` or `SUBAGENT_ERROR`; the runtime groups each run into one nested assistant message and attaches it to that call. The sub-agent's `name`, `description`, `result`, `interruptIds`, and `errorCode` ride on the nested message's `metadata.custom.agui`. A run whose `parentToolCallId` names no reachable call renders in the parent thread instead.
-
-## Recursive sub-agents
-
-A nested tool call renders its own `MessagePartPrimitive.Messages` inside a `MessagePrimitive.Parts` render function.
-
-```tsx
-render: () => (
-  <MessagePartPrimitive.Messages>
-    {({ message }) => {
-      if (message.role === "user") return <MyUserMessage />;
-      return (
-        <MessagePrimitive.Parts>
-          {({ part }) => {
-            if (part.type === "text") return <MyText />;
-            if (part.type === "tool-call" && part.toolName === "invoke_researcher") {
-              return (
-                <MessagePartPrimitive.Messages>
-                  {({ message: nested }) =>
-                    nested.role === "user" ? <MyUserMessage /> : <MyAssistantMessage />
-                  }
-                </MessagePartPrimitive.Messages>
-              );
-            }
-            if (part.type === "tool-call") return part.toolUI ?? null;
-            return null;
-          }}
-        </MessagePrimitive.Parts>
-      );
-    }}
-  </MessagePartPrimitive.Messages>
-),
-```
-
-## Rendering a message array outside a tool call
-
-`ReadonlyThreadProvider` renders a `ThreadMessage[]` as a thread anywhere, inheriting the parent's tool UI registrations and model context through scope inheritance.
-
-```tsx
+```ts title="app/api/chat/researcher.ts"
+import { openai } from "@ai-sdk/openai";
 import {
+  isStepCount,
+  readUIMessageStream,
+  streamText,
+  tool,
+  toUIMessageStream,
+} from "ai";
+import { z } from "zod";
+import { researchTools } from "./research-tools";
+
+export const invokeResearcher = tool({
+  description: "Research a question in depth.",
+  inputSchema: z.object({ question: z.string() }),
+  execute: async function* ({ question }, options) {
+    const result = streamText({
+      model: openai("gpt-6-luna"),
+      instructions: "Research the question, then finish with a short summary.",
+      prompt: question,
+      tools: researchTools,
+      stopWhen: isStepCount(10),
+      abortSignal: options.abortSignal,
+    });
+    for await (const message of readUIMessageStream({
+      stream: toUIMessageStream({ stream: result.stream }),
+      // Without it a failed researcher looks like a short, finished one.
+      terminateOnError: true,
+    })) {
+      yield message;
+    }
+  },
+  toModelOutput: ({ output }) => ({
+    type: "text",
+    value:
+      output?.parts.findLast((part) => part.type === "text")?.text ??
+      "No summary",
+  }),
+});
+```
+
+Add it to the route's tool set as `invoke_researcher: invokeResearcher`, after the toolkit's tools. `toModelOutput` also runs on later turns because the route passes the set to `convertToModelMessages`.
+
+In the browser, convert `result` to a thread message:
+
+```tsx title="app/researcher-tool-ui.tsx"
+"use client";
+
+import {
+  fromThreadMessageLike,
+  MessagePrimitive,
   ReadonlyThreadProvider,
   ThreadPrimitive,
-  type ThreadMessage,
+  type ThreadMessageLike,
+  type ToolCallMessagePartComponent,
 } from "@assistant-ui/react";
+import { getToolName, isToolUIPart, type UIMessage } from "ai";
+import { useMemo } from "react";
+import { MarkdownText } from "@/components/assistant-ui/elements/markdown-text";
+import { ToolFallback } from "@/components/assistant-ui/elements/tool-fallback.aui";
 
-function SubConversation({ messages }: { messages: readonly ThreadMessage[] }) {
-  return (
-    <ReadonlyThreadProvider messages={messages}>
-      <ThreadPrimitive.Messages>
-        {({ message }) =>
-          message.role === "user" ? <MyUserMessage /> : <MyAssistantMessage />
-        }
-      </ThreadPrimitive.Messages>
-    </ReadonlyThreadProvider>
+type Part = Exclude<ThreadMessageLike["content"], string>[number];
+
+const toThreadMessage = (message: UIMessage, id: string, running: boolean) =>
+  fromThreadMessageLike(
+    {
+      role: "assistant",
+      content: message.parts.flatMap((part): Part[] => {
+        if (part.type === "text") return [{ type: "text", text: part.text }];
+        if (isToolUIPart(part))
+          return [
+            {
+              type: "tool-call",
+              toolCallId: part.toolCallId,
+              toolName: getToolName(part),
+              argsText: JSON.stringify(part.input ?? {}),
+              result: part.output,
+            },
+          ];
+        return [];
+      }),
+    },
+    id,
+    running ? { type: "running" } : { type: "complete", reason: "stop" },
   );
+
+export const ResearcherToolUI: ToolCallMessagePartComponent<
+  { question: string },
+  UIMessage
+> = ({ args, result, status, isError, toolCallId }) => {
+  const running = status.type === "running";
+  const messages = useMemo(
+    () =>
+      result && !isError ? [toThreadMessage(result, toolCallId, running)] : [],
+    [result, isError, toolCallId, running],
+  );
+
+  return (
+    <section>
+      <h4>{args.question}</h4>
+      {isError && <p>The researcher failed</p>}
+      <ReadonlyThreadProvider messages={messages}>
+        <ThreadPrimitive.Messages>
+          {() => (
+            <MessagePrimitive.Root>
+              <MessagePrimitive.Parts>
+                {({ part }) => {
+                  if (part.type === "text") return <MarkdownText />;
+                  if (part.type === "tool-call")
+                    return part.toolUI ?? <ToolFallback {...part} />;
+                  return null;
+                }}
+              </MessagePrimitive.Parts>
+            </MessagePrimitive.Root>
+          )}
+        </ThreadPrimitive.Messages>
+      </ReadonlyThreadProvider>
+    </section>
+  );
+};
+```
+
+Register it as `invoke_researcher: { execute: externalTool(), display: "standalone", render: ResearcherToolUI }`. The whole sub-agent message is saved with the thread, so keep its tools from returning huge results. `fromThreadMessageLike` is experimental and can change in any release.
+
+`ReadonlyThreadProvider` works outside tool calls too, for any `ThreadMessage[]` you want to show as a transcript.
+
+## Progress across all sub-agents
+
+`s.thread.tasks` lists every tool call that carries `messages`, in document order and with nested ones, so it stays empty for the AI SDK recipe above. Select the array and derive from it with `useMemo`:
+
+```tsx title="components/task-count.tsx"
+import { useAuiState } from "@assistant-ui/react";
+import { useMemo } from "react";
+
+export function TaskCount() {
+  const tasks = useAuiState((s) => s.thread.tasks);
+  const running = useMemo(
+    () => tasks.filter((task) => task.status.type === "running").length,
+    [tasks],
+  );
+  return tasks.length ? <p>{`${running} of ${tasks.length} running`}</p> : null;
 }
 ```
+
+## Limits
+
+- Nothing inside a nested thread can be answered: `addResult`, `resume` and `respondToApproval` do nothing. `s.thread.capabilities.answerToolCall` is `false` there, so hide the controls. Ask for approval on the outer call instead.
+- A nested message left in status `running` keeps the outer message running. If your code fills `messages`, set a final status when the sub-agent ends.
+- For timing, spans and waterfalls instead of messages, see the [observability skill](../../observability/SKILL.md).

@@ -1,145 +1,93 @@
 # Assistant Frame
 
-Share model context (tools and instructions) across an iframe boundary. An embedded app, plugin, or sandboxed widget can contribute capabilities to the assistant running in the parent window, while its tool executors keep running inside the iframe's own origin and permissions.
+An app inside an iframe can offer tools and instructions to the assistant in the parent window. The tools run in the iframe, with its origin and session. The parent receives only their schemas and results, over `postMessage`.
 
-## Contents
+Use it for a plugin or an embedded product that you or a partner controls. For widgets that an MCP server ships, use MCP Apps in [tools](../../tools/references/mcp-apps.md). For HTML that a model wrote, use the sandboxed frame in [generative-ui](../../generative-ui/references/generative-frame.md).
 
-- [In the iframe: AssistantFrameProvider](#in-the-iframe-assistantframeprovider)
-- [In the parent: useAssistantFrameHost](#in-the-parent-useassistantframehost)
-- [Origin validation](#origin-validation)
-- [Multiple providers](#multiple-providers)
-- [Low-level: AssistantFrameHost](#low-level-assistantframehost)
-- [Sandboxing the iframe](#sandboxing-the-iframe)
+## In the iframe
 
-Two pieces make up the bridge:
+Collect tools in a `ModelContextRegistry` and publish it to the parent's exact origin:
 
-- **`AssistantFrameProvider`**: a static class that runs inside the iframe and publishes one or more `ModelContextRegistry` instances as model context.
-- **`useAssistantFrameHost`** (or the underlying `AssistantFrameHost` class): runs in the parent window, connects to the iframe over `postMessage`, and merges the iframe's tools and instructions into the parent's own model context.
-
-## In the iframe: AssistantFrameProvider
-
-Build a `ModelContextRegistry`, add tools and instructions to it, then publish it with `addModelContextProvider`.
-
-```tsx
-// iframe.tsx
-import { AssistantFrameProvider, ModelContextRegistry } from "@assistant-ui/react";
+```ts title="embed/assistant.ts"
+import {
+  AssistantFrameProvider,
+  ModelContextRegistry,
+} from "@assistant-ui/react";
 import { z } from "zod";
 
 const registry = new ModelContextRegistry();
 
-AssistantFrameProvider.addModelContextProvider(registry, "https://parent-app.com");
-
 registry.addTool({
-  toolName: "searchProducts",
-  description: "Search for products in the catalog",
-  parameters: z.object({
-    query: z.string(),
-    category: z.string().optional(),
-  }),
-  execute: async ({ query, category }) => {
-    // Runs inside the iframe, with the iframe's own permissions.
-    const results = await searchAPI(query, category);
-    return { products: results };
+  toolName: "catalog_search",
+  description: "Searches the partner catalog.",
+  parameters: z.object({ query: z.string() }),
+  execute: async ({ query }: { query: string }) => {
+    const response = await fetch(`/api/search?q=${encodeURIComponent(query)}`);
+    return response.json();
   },
 });
 
-const instructionHandle = registry.addInstruction("You are a helpful assistant.");
-instructionHandle.update("You have access to a product catalog search tool.");
+registry.addInstruction("Use catalog_search for partner products.");
+
+export const stopSharing = AssistantFrameProvider.addModelContextProvider(
+  registry,
+  "https://app.example.com",
+);
 ```
 
-`addModelContextProvider` returns an unsubscribe function. `registry.addTool` / `addInstruction` / `addProvider` each return a handle with `update(...)` and `remove()`; see [model-context.md](./model-context.md#modelcontextregistry) for the full registry API.
+Import the file once in the embedded page. No runtime or provider component is needed there. Later changes to the registry reach the parent on their own, and `stopSharing()` withdraws everything.
 
-## In the parent: useAssistantFrameHost
+## In the parent
 
-Point the hook at a ref on the `<iframe>` element. It connects once the iframe is mounted and keeps the parent's model context in sync as the iframe's registries change.
+```tsx title="components/partner-frame.tsx"
+"use client";
 
-```tsx
-// parent.tsx
-import { useAssistantFrameHost } from "@assistant-ui/react";
-import { useRef } from "react";
+import { useCallback, useRef } from "react";
+import {
+  useAssistantFrameHost,
+  useAui,
+  type AssistantFrameHost,
+} from "@assistant-ui/react";
 
-function ParentComponent() {
+export function PartnerFrame() {
   const iframeRef = useRef<HTMLIFrameElement>(null);
+  const aui = useAui();
+  const register = useCallback(
+    (host: AssistantFrameHost) => aui.modelContext.register(host),
+    [aui],
+  );
 
   useAssistantFrameHost({
     iframeRef,
-    targetOrigin: "https://trusted-iframe-domain.com",
+    targetOrigin: "https://embed.partner.com",
+    register,
   });
 
   return (
-    <div>
-      <Thread />
-      <iframe
-        ref={iframeRef}
-        src="https://trusted-iframe-domain.com/embed"
-        title="Embedded App"
-      />
-    </div>
+    <iframe
+      ref={iframeRef}
+      src="https://embed.partner.com/assistant"
+      title="Partner catalog"
+      sandbox="allow-scripts allow-same-origin allow-forms"
+    />
   );
 }
 ```
 
-`useAssistantFrameHost` needs to run somewhere inside `AssistantRuntimeProvider`; the tools and instructions it receives merge into the runtime's model context the same way any other provider's do.
+`register` is required and has to be stable, because a new function reconnects the frame. The tools then behave like other browser tools: the route forwards `system` and `tools`, and the runtime needs `sendAutomaticallyWhen`, as in [SKILL.md](../SKILL.md).
 
-## Origin validation
+## Origins and trust
 
-Both sides validate the message origin before trusting anything the other sends.
+- Both sides check the sender's origin and window. `targetOrigin` defaults to the page's own origin on each side, so a cross-origin embed must name the other one exactly, on both sides.
+- `"*"` accepts any origin. Do not use it for a frame that has tools or private instructions.
+- A frame has one origin policy. Publishing to two different explicit origins throws.
+- The frame's instructions join your system prompt, and its tool results go to the model. Connect only frames you trust with that, and keep approvals and authorization for your own tools in place.
+- A sandboxed frame without `allow-same-origin` has the origin `null` and never matches. Add that flag only for a frame on a different origin than your app.
 
-- `AssistantFrameProvider.addModelContextProvider(provider, targetOrigin?)`: when `targetOrigin` is omitted, the provider only replies to `window.location.origin`. Every provider registered in one frame shares that frame's origin policy: registering an explicit origin tightens an existing wildcard policy, while registering two different explicit origins throws. Unsubscribing a registration drops its requirement.
-- `useAssistantFrameHost({ iframeRef, targetOrigin? })` and the `AssistantFrameHost` constructor: `targetOrigin` defaults to `window.location.origin`.
-- The wildcard `"*"` is available as an explicit opt-in on the provider side, but avoid it for any iframe that exposes tools or sensitive instructions; a cross-origin embed should name the exact origin on both sides.
+## Limits
 
-Tool executors run in the iframe's context, not the parent's, so a tool that touches something sensitive (a database, an internal API) stays sandboxed there; the parent only ever receives the tool's declared schema and its results.
-
-## Multiple providers
-
-An iframe can publish more than one registry, useful for keeping unrelated capabilities (a catalog, an analytics panel) in separate registries with their own lifecycle.
-
-```tsx
-const catalogRegistry = new ModelContextRegistry();
-const analyticsRegistry = new ModelContextRegistry();
-
-const unsubscribeCatalog = AssistantFrameProvider.addModelContextProvider(
-  catalogRegistry,
-  "https://parent-app.com",
-);
-const unsubscribeAnalytics = AssistantFrameProvider.addModelContextProvider(
-  analyticsRegistry,
-  "https://parent-app.com",
-);
-
-// Later:
-unsubscribeCatalog();
-unsubscribeAnalytics();
-```
-
-`AssistantFrameProvider.dispose()` tears down every provider registered in the current frame at once.
-
-## Low-level: AssistantFrameHost
-
-`useAssistantFrameHost` wraps this class; reach for it directly outside React, or when you need `getModelContext()` on demand instead of through the runtime.
-
-```tsx
-import { AssistantFrameHost } from "@assistant-ui/react";
-
-const host = new AssistantFrameHost(iframeWindow, "https://iframe-app.com");
-
-const context = host.getModelContext();
-// => { system: "...", tools: { ... } }
-
-const unsubscribe = host.subscribe(() => {
-  console.log("Context updated:", host.getModelContext());
-});
-
-host.dispose();
-```
-
-Messages between the two sides travel over a single `postMessage` channel, named by the exported constant `FRAME_MESSAGE_CHANNEL` (`"assistant-ui-frame"`). You will not normally construct these messages yourself; both `AssistantFrameProvider` and `AssistantFrameHost` handle the protocol.
-
-## Sandboxing the iframe
-
-Since tool executors run inside the iframe, treat the embed like any other third-party content: serve it from its own origin, and add the standard HTML `sandbox` attribute (for example `sandbox="allow-scripts allow-same-origin"`, scoped to what the embedded app actually needs) alongside the `targetOrigin` checks above. Origin validation stops a different page from impersonating the iframe or the parent; the `sandbox` attribute limits what the embedded page itself can do to the rest of the document.
-
-## Related
-
-- [model-context.md](./model-context.md) for `ModelContextRegistry`, providers, and handles used on both sides of the bridge.
+- A call fails after 30 seconds, and when the frame navigates or is removed.
+- Arguments are checked in the iframe against the tool's schema. Results have to survive `postMessage`, so return plain data.
+- Only the name, description, parameters, type, and disabled flag cross over. `human()` is not supported in a frame, and `toModelOutput` and streaming executors are not used. Calls show as `ToolFallback` in the parent.
+- A name the parent already uses stays with the parent. If two frames publish the same name, neither tool is registered. Both cases log a warning, so prefix names per partner.
+- Outside React, use `new AssistantFrameHost(iframe.contentWindow, origin)` as a model context provider. Call its `frameLoaded()` on every `load` event of the iframe, and `dispose()` at the end.

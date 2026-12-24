@@ -1,187 +1,325 @@
-# Google ADK Runtime
+# Google ADK
 
-`@assistant-ui/react-google-adk` integrates with [Google ADK JS](https://github.com/google/adk-js) (`LlmAgent`, sequential/parallel/loop agents) and ADK Python backends: streaming text, tool calls, multi-agent orchestration, code execution, session state, tool confirmations, auth flows, and input requests. The package normalizes snake_case event fields from ADK Python automatically (`function_call` to `functionCall`, and so on); no configuration is needed to point at either backend.
+`@assistant-ui/react-google-adk` renders agents built with Google's Agent Development Kit. Use it when the agent is an ADK agent, in TypeScript inside your own app or behind an ADK server in any language. It covers what ADK adds to a chat: tool confirmations, credential requests, session state, artifacts and agent transfers.
 
 ## Contents
 
-- [Install](#install) | [Quickstart](#quickstart) | [Direct server connection](#direct-adk-server-connection) | [Server helpers](#server-helpers) | [Thread management](#thread-management) | [Message editing](#message-editing-and-regeneration) | [Hooks reference](#hooks-reference)
+- [Install and wiring](#install-and-wiring)
+- [Threads and history](#threads-and-history)
+- [Connecting to an ADK server](#connecting-to-an-adk-server)
+- [Approvals, credentials and questions](#approvals-credentials-and-questions)
+- [Tools](#tools)
+- [Session state](#session-state)
+- [Stop, edit, attachments](#stop-edit-attachments)
+- [Gotchas](#gotchas)
 
-## Install
+## Install and wiring
 
 ```bash
-npm install @assistant-ui/react @assistant-ui/react-google-adk @google/adk
+npm install @assistant-ui/react @assistant-ui/react-google-adk @google/adk zod
 ```
 
-`@google/adk` is server-side only; the client runtime has no dependency on it.
+Only the server uses `@google/adk`. It reads the Gemini key from `GOOGLE_GENAI_API_KEY`, `GOOGLE_API_KEY` or `GEMINI_API_KEY`.
 
-## Quickstart
+```ts title="lib/adk-runner.ts"
+import {
+  FunctionTool,
+  InMemorySessionService,
+  LlmAgent,
+  Runner,
+} from "@google/adk";
+import { z } from "zod";
 
-`createAdkApiRoute` builds a proxy API route in one line:
-
-```ts title="app/api/chat/route.ts"
-import { createAdkApiRoute } from "@assistant-ui/react-google-adk/server";
-import { InMemoryRunner, LlmAgent } from "@google/adk";
+const deleteFile = new FunctionTool({
+  name: "delete_file",
+  description: "Delete a file.",
+  parameters: z.object({ path: z.string() }),
+  requireConfirmation: true,
+  execute: async ({ path }) => ({ deleted: path }),
+});
 
 const agent = new LlmAgent({
-  name: "my_agent",
-  model: "gemini-2.5-flash",
+  name: "assistant",
+  model: "gemini-3.8-flash",
   instruction: "You are a helpful assistant.",
+  tools: [deleteFile],
 });
-const runner = new InMemoryRunner({ agent, appName: "my-app" });
+
+// Survives dev reloads, and is shared by every route that imports this file.
+const store = globalThis as { adkSessions?: InMemorySessionService };
+store.adkSessions ??= new InMemorySessionService();
+
+export const appName = "my-app";
+export const runner = new Runner({
+  agent,
+  appName,
+  sessionService: store.adkSessions,
+});
+```
+
+```ts title="app/api/adk/route.ts"
+import { createAdkApiRoute } from "@assistant-ui/react-google-adk/server";
+import { StreamingMode } from "@google/adk";
+import { runner } from "@/lib/adk-runner";
+import { requireUser } from "@/lib/auth";
 
 export const POST = createAdkApiRoute({
   runner,
-  userId: "user_1",
-  sessionId: (req) => new URL(req.url).searchParams.get("sessionId") ?? "default",
+  userId: async (req) => (await requireUser(req)).id,
+  sessionId: (_req, clientSessionId) => {
+    if (!clientSessionId) throw new Error("Missing ADK session id");
+    return clientSessionId;
+  },
+  resolveRunConfig: () => ({ streamingMode: StreamingMode.SSE }),
 });
 ```
 
-`userId` and `sessionId` each accept a static string or `(req: Request) => string`.
+`requireUser` is your session check. The session id comes from the browser, so it selects a conversation but proves nothing: access is scoped by `userId`. The route creates a missing session on the first message. Without `resolveRunConfig` ADK sends each reply as one block instead of streaming it.
 
-```tsx title="components/MyAssistant.tsx"
+```tsx title="app/assistant.tsx"
 "use client";
 
 import { AssistantRuntimeProvider } from "@assistant-ui/react";
-import { useAdkRuntime, createAdkStream } from "@assistant-ui/react-google-adk";
+import { createAdkStream, useAdkRuntime } from "@assistant-ui/react-google-adk";
 import { Thread } from "@/components/assistant-ui/elements/thread.aui";
 
-export function MyAssistant() {
-  const runtime = useAdkRuntime({ stream: createAdkStream({ api: "/api/chat" }) });
+const stream = createAdkStream({ api: "/api/adk" });
+
+export function Assistant() {
+  const runtime = useAdkRuntime({
+    stream,
+    unstable_allowCancellation: true,
+  });
+
   return (
     <AssistantRuntimeProvider runtime={runtime}>
-      <Thread />
+      <main className="h-dvh">
+        <Thread />
+      </main>
     </AssistantRuntimeProvider>
   );
 }
 ```
 
-Add adapters (attachments, history, speech, feedback) the same way as any runtime:
+`unstable_allowCancellation` adds the Stop button. The name can change in any release.
 
-```tsx
-const runtime = useAdkRuntime({
-  stream: createAdkStream({ api: "/api/chat" }),
-  adapters: { attachments, history, speech, feedback },
+## Threads and history
+
+With the wiring above, threads live in memory and are gone after a reload. `createAdkSessionAdapter` turns ADK sessions into a thread list and rebuilds messages from their events. It calls ADK's session REST paths, which this route serves from your own runner:
+
+```ts title="app/api/adk/apps/[app]/users/[user]/sessions/[[...id]]/route.ts"
+import { appName, runner } from "@/lib/adk-runner";
+import { requireUser } from "@/lib/auth";
+
+type Context = { params: Promise<{ id?: string[] }> };
+
+// The user in the URL is ignored. The signed-in user decides.
+const scope = async (req: Request, { params }: Context) => ({
+  appName,
+  userId: (await requireUser(req)).id,
+  sessionId: (await params).id?.[0],
+});
+
+export async function GET(req: Request, context: Context) {
+  const { sessionId, ...owner } = await scope(req, context);
+  if (sessionId === undefined) {
+    const { sessions } = await runner.sessionService.listSessions(owner);
+    return Response.json(sessions);
+  }
+  const session = await runner.sessionService.getSession({
+    ...owner,
+    sessionId,
+  });
+  return session ? Response.json(session) : new Response(null, { status: 404 });
+}
+
+export async function POST(req: Request, context: Context) {
+  const { sessionId: _, ...owner } = await scope(req, context);
+  return Response.json(await runner.sessionService.createSession(owner));
+}
+
+export async function DELETE(req: Request, context: Context) {
+  const { sessionId, ...owner } = await scope(req, context);
+  if (sessionId === undefined) return new Response(null, { status: 404 });
+  await runner.sessionService.deleteSession({ ...owner, sessionId });
+  return new Response(null, { status: 204 });
+}
+```
+
+```tsx title="app/assistant.tsx"
+"use client";
+
+import { AssistantRuntimeProvider } from "@assistant-ui/react";
+import {
+  createAdkSessionAdapter,
+  createAdkStream,
+  useAdkRuntime,
+} from "@assistant-ui/react-google-adk";
+import { Thread } from "@/components/assistant-ui/elements/thread.aui";
+import { ThreadList } from "@/components/assistant-ui/elements/thread-list.aui";
+
+const stream = createAdkStream({ api: "/api/adk" });
+const { adapter, load } = createAdkSessionAdapter({
+  apiUrl: "/api/adk",
+  appName: "my-app",
+  userId: "me",
+});
+
+export function Assistant() {
+  const runtime = useAdkRuntime({
+    stream,
+    sessionAdapter: adapter,
+    load,
+    unstable_allowCancellation: true,
+  });
+
+  return (
+    <AssistantRuntimeProvider runtime={runtime}>
+      <main className="grid h-dvh grid-cols-[240px_1fr]">
+        <ThreadList />
+        <Thread />
+      </main>
+    </AssistantRuntimeProvider>
+  );
+}
+```
+
+- Pass both: `sessionAdapter` supplies the list and `load` the messages.
+- ADK sessions have no title and no archive, so rename and archive calls succeed and change nothing. For titles, wrap the adapter and store them yourself.
+- `InMemorySessionService` loses everything on a restart. In production pass a persistent service to `Runner`, such as ADK's `DatabaseSessionService`.
+- With Assistant Cloud pass `cloud`, `create` (return the ADK session id as `externalId`) and `load`. `sessionAdapter` wins over `cloud`, `create` and `delete`, so do not pass both.
+
+## Connecting to an ADK server
+
+Without a route of your own, give both helpers the server address and `appName` and `userId`. The stream then posts to `/run_sse` on the ADK server.
+
+```ts title="lib/adk-direct.ts"
+import {
+  createAdkSessionAdapter,
+  createAdkStream,
+} from "@assistant-ui/react-google-adk";
+
+const server = "http://localhost:8000";
+const appName = "my_agent";
+const userId = "local-user";
+
+export const stream = createAdkStream({ api: server, appName, userId });
+export const { adapter, load, artifacts } = createAdkSessionAdapter({
+  apiUrl: server,
+  appName,
+  userId,
 });
 ```
 
-## Direct ADK server connection
+The browser names the user here, so this suits local work or a server that checks the `headers` you add to both helpers. In production put a proxy with your own user check in front. The server also has to allow your origin through CORS.
 
-`createAdkStream` also supports **direct mode**, connecting straight to an ADK server without a proxy route:
+## Approvals, credentials and questions
 
-```ts
-const stream = createAdkStream({ api: "http://localhost:8000", appName: "my-app", userId: "user-1" });
-```
+A tool with `requireConfirmation: true` (or a predicate over its arguments) pauses before it runs. The runtime shows that as a tool approval, so the stock `Thread` renders Allow and Deny without client code. ADK takes only yes or no, so a deny reason is not sent.
 
-Pair it with `createAdkSessionAdapter` to back the thread list with ADK sessions:
+| ADK asks for | Read it with | Answer it with |
+| --- | --- | --- |
+| A confirmation | the tool approval, or `useAdkToolConfirmations()` for `hint` and `payload` | Allow or Deny, or `useAdkConfirmTool()(toolCallId, confirmed, payload)` |
+| A credential | `useAdkAuthRequests()` | `useAdkSubmitAuth()(toolCallId, credential)` |
+| An answer from a workflow's `RequestInput` | the `adk_request_input` tool call | `useAdkSubmitInput()(toolCallId, value)` |
 
-```tsx
-import { useAdkRuntime, createAdkStream, createAdkSessionAdapter } from "@assistant-ui/react-google-adk";
+For OAuth your app owns the browser round trip. Open the `authUri` that ADK put in the request, then hand back the full URL the user was redirected to. ADK exchanges the code itself.
 
-const ADK_URL = "http://localhost:8000";
-const { adapter, load, artifacts } = createAdkSessionAdapter({ apiUrl: ADK_URL, appName: "my-app", userId: "user-1" });
+```tsx title="components/auth-requests.tsx"
+"use client";
 
-const runtime = useAdkRuntime({
-  stream: createAdkStream({ api: ADK_URL, appName: "my-app", userId: "user-1" }),
-  sessionAdapter: adapter,
-  load,
-});
-```
+import {
+  useAdkAuthRequests,
+  useAdkSubmitAuth,
+  type AdkAuthCredential,
+} from "@assistant-ui/react-google-adk";
 
-`adapter` is a `RemoteThreadListAdapter` over ADK's session REST API; `load` reconstructs messages from session events via `AdkEventAccumulator`; `artifacts` fetches, lists, and deletes session artifacts (see [Artifacts](#hooks-reference)).
+type AuthConfig = { exchangedAuthCredential?: AdkAuthCredential };
 
-## Server helpers
+export function AuthRequests() {
+  const requests = useAdkAuthRequests();
+  const submitAuth = useAdkSubmitAuth();
 
-Under the `/server` subpath:
-
-```ts
-import { createAdkApiRoute, adkEventStream, parseAdkRequest, toAdkContent } from "@assistant-ui/react-google-adk/server";
-```
-
-- **`createAdkApiRoute`**: the one-liner route handler shown above.
-- **`adkEventStream(events)`**: converts an `AsyncGenerator<Event>` from `Runner.runAsync()` into an SSE `Response`, sending an initial `:ok` comment to keep proxies alive.
-- **`parseAdkRequest`/`toAdkContent`**: lower-level helpers for a custom route; `parseAdkRequest` yields `{ type: "message" | "tool-result", config, stateDelta }`, and `toAdkContent` converts the parsed request to ADK's `Content` format.
-
-```ts
-const parsed = await parseAdkRequest(req);
-const newMessage = toAdkContent(parsed);
-const events = runner.runAsync({ userId, sessionId, newMessage, stateDelta: parsed.stateDelta });
-return adkEventStream(events);
-```
-
-## Thread management
-
-Three options, same shape as every runtime (see [runtime](../../runtime/SKILL.md)): the ADK session adapter above, custom `create`/`load`/`delete` callbacks against your own session store, or an `AssistantCloud` instance passed as `cloud`.
-
-## Message editing and regeneration
-
-Provide `getCheckpointId` to enable edit and regenerate buttons; without it, neither appears (truncating client-side messages without a matching server checkpoint would corrupt state):
-
-```ts
-const runtime = useAdkRuntime({
-  stream: createAdkStream({ api: "/api/chat" }),
-  getCheckpointId: async (threadId, parentMessages) => checkpointId,
-});
-```
-
-The resolved id reaches `stream` as `config.checkpointId`.
-
-## Event handlers and run config
-
-```ts
-const runtime = useAdkRuntime({
-  stream: createAdkStream({ api: "/api/chat" }),
-  eventHandlers: {
-    onError: (error) => console.error("Stream error:", error),
-    onAgentTransfer: (toAgent) => console.log("Agent transferred to:", toAgent),
-    onCustomEvent: (key, value) => console.log("Custom metadata:", key, value),
-  },
-});
-```
-
-`useAdkSend()` sends raw messages with a per-run `AdkRunConfig` and a `stateDelta` merged into ADK's session state:
-
-```ts
-import { useAdkSend } from "@assistant-ui/react-google-adk";
-
-const send = useAdkSend();
-send(messages, {
-  runConfig: { streamingMode: "sse", maxLlmCalls: 10, pauseOnToolCalls: true },
-  stateDelta: { taskId: "abc", mode: "verbose" },
-});
-```
-
-## Hooks reference
-
-All hooks import from `@assistant-ui/react-google-adk` and require the runtime provider.
-
-| Hook | Returns |
-| --- | --- |
-| `useAdkAgentInfo()` | Current agent name and branch path (multi-agent) |
-| `useAdkSessionState()` | Full accumulated session state delta |
-| `useAdkAppState()` / `useAdkUserState()` / `useAdkTempState()` | State filtered to the `app:*` / `user:*` / `temp:*` prefix (stripped; temp is not persisted) |
-| `useAdkSend()` | Send raw ADK messages |
-| `useAdkToolConfirmations()` / `useAdkConfirmTool()` | Pending tool confirmations (from `SecurityPlugin` or tool callbacks) and a `(toolCallId, approved) => void` responder |
-| `useAdkAuthRequests()` / `useAdkSubmitAuth()` | Pending OAuth/auth requests and a `(toolCallId, credential: AdkAuthCredential) => void` submitter (`apiKey`, `http`, `oauth2`, `openIdConnect`, `serviceAccount`) |
-| `useAdkSubmitInput()` | Answers an ADK Python 2.0+ Workflow `RequestInput` node's `adk_request_input` long-running call from a tool renderer; wraps the answer as `{ result }` to match ADK's `unwrap_response` contract |
-| `useAdkLongRunningToolIds()` | IDs of long-running tools awaiting input |
-| `useAdkArtifacts()` | Artifact delta (filename to version) |
-| `useAdkEscalation()` | Whether escalation was requested |
-| `useAdkMessageMetadata()` | Per-message grounding, citation, and usage metadata |
-
-```tsx
-import { useAdkToolConfirmations, useAdkConfirmTool } from "@assistant-ui/react-google-adk";
-
-function ToolConfirmationUI() {
-  const confirmations = useAdkToolConfirmations();
-  const confirmTool = useAdkConfirmTool();
-  return confirmations.map((conf) => (
-    <div key={conf.toolCallId}>
-      <p>Tool "{conf.toolName}" wants to run. {conf.hint}</p>
-      <button onClick={() => confirmTool(conf.toolCallId, true)}>Approve</button>
-      <button onClick={() => confirmTool(conf.toolCallId, false)}>Deny</button>
-    </div>
+  return requests.map(({ toolCallId, authConfig }) => (
+    <button
+      key={toolCallId}
+      onClick={async () => {
+        const authUri = (authConfig as AuthConfig).exchangedAuthCredential
+          ?.oauth2?.authUri;
+        // Your popup or redirect flow. Resolves with the redirect URL.
+        const authResponseUri = await completeOAuth(authUri);
+        await submitAuth(toolCallId, {
+          authType: "oauth2",
+          oauth2: { authResponseUri },
+        });
+      }}
+    >
+      Sign in
+    </button>
   ));
 }
 ```
 
-Register a `RequestInputToolUI` the same way as any tool renderer (through a toolkit's `render`, see [tools](../../tools/SKILL.md)), calling `useAdkSubmitInput()` from inside it.
+An `adk_request_input` call has no UI of its own. Register a renderer for that name with `type: "backend"` that shows `args.message` and calls `useAdkSubmitInput()`. See [tool UI](../../tools/references/tool-ui.md).
+
+## Tools
+
+ADK runs its own tools. To render one, register a toolkit entry of the same name with `type: "backend"` and `render`.
+
+A tool that the browser runs has to be a `LongRunningFunctionTool` on the agent. A registered `execute` runs only for a call that ADK marked as long running. For any other tool ADK answers the call itself and the browser version never runs. The same rule covers a form that calls `addResult`. When several such calls are open in one run, the runtime sends their results together.
+
+## Session state
+
+`useAdkSessionState()` returns the state the events have reported so far. `useAdkAppState()`, `useAdkUserState()` and `useAdkTempState()` return the keys with the `app:`, `user:` or `temp:` prefix, without the prefix.
+
+To change state from the client, send a delta with a message:
+
+```tsx title="components/tone-button.tsx"
+"use client";
+
+import { useAdkSend } from "@assistant-ui/react-google-adk";
+
+export function FormalToneButton() {
+  const send = useAdkSend();
+  return (
+    <button
+      onClick={() =>
+        send(
+          [
+            {
+              id: crypto.randomUUID(),
+              type: "human",
+              content: "Use a formal tone from now on.",
+            },
+          ],
+          { stateDelta: { tone: "formal" } },
+        )
+      }
+    >
+      Formal tone
+    </button>
+  );
+}
+```
+
+`createAdkApiRoute` drops `stateDelta` and `runConfig` from the browser unless you pass `resolveStateDelta` and `resolveRunConfig`. Return only keys you checked. A client that can write `app:` keys changes state for every user.
+
+Other hooks: `useAdkAgentInfo()` (active agent and branch), `useAdkArtifacts()` (file name to version; load the content with `artifacts` from the session adapter), `useAdkEscalation()`, `useAdkMessageMetadata()` (grounding, citations, token usage). Transfers between agents reach `eventHandlers.onAgentTransfer`.
+
+## Stop, edit, attachments
+
+- **Stop** closes the request, and the route then stops the ADK run. There is no rejoin: a reload during a run loads what the session has stored.
+- **Edit and Regenerate** are hidden until you pass `getCheckpointId(sessionId, parentMessages)`, which returns the invocation id of the turn to replace. They work against an ADK Python server 2.14 or later. The route from `createAdkApiRoute` answers 409 unless your runner implements `runFromCheckpoint`. See the [API reference](https://www.assistant-ui.com/docs/runtimes/google-adk/api).
+- **Attachments:** pass `adapters: { attachments }`. Files go to the model as `inlineData`, or as `fileData` for a URL.
+
+## Gotchas
+
+| Symptom | Cause | Fix |
+| --- | --- | --- |
+| Replies appear all at once | ADK's streaming mode defaults to none | Return `streamingMode: StreamingMode.SSE` from `resolveRunConfig` |
+| `runConfig` or `stateDelta` has no effect | The route ignores client values | Add the matching resolver |
+| A browser tool never executes | The agent declares it as a normal tool | Use `LongRunningFunctionTool` |
+| The conversation is gone after a server restart | `InMemorySessionService` | Use a persistent session service |
+| `No pending ADK tool confirmation for approval id` | The confirmation was answered already | Read the pending list again instead of keeping ids |
+
+Docs: https://www.assistant-ui.com/docs/runtimes/google-adk/overview

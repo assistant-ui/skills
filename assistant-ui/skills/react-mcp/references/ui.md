@@ -1,151 +1,229 @@
-# MCP configuration UI
+# Server management UI
 
-Use the copied `McpConfigDialog` for the standard configuration flow. Use `McpManagerPrimitive`, `McpServerPrimitive`, and `McpAddFormPrimitive` when the product needs a different layout. All primitives read the mounted `mcp` scope and are unstyled.
+Start with the copied dialog. Compose the primitives when servers belong on a settings page or need another layout. All of it must render below the manager.
 
-## Contents
+- [The dialog](#the-dialog)
+- [Your own server list](#your-own-server-list)
+- [The add form](#the-add-form)
+- [Elicitation forms](#elicitation-forms)
+- [Cards for single tools](#cards-for-single-tools)
 
-- [Drop in dialog](#drop-in-dialog)
-- [Manager and server primitives](#manager-and-server-primitives)
-- [Add custom server form](#add-custom-server-form)
-- [State and hooks](#state-and-hooks)
-
-## Drop in dialog
-
-Install the runtime connected element and keep the copied source under `components/assistant-ui/elements/`.
+## The dialog
 
 ```bash
-npx assistant-ui@latest add mcp-config
+npx shadcn@latest add @assistant-ui/mcp-config
 ```
 
-```tsx
-import { McpConfigDialog } from "@/components/assistant-ui/elements/mcp-config.aui";
+`<McpConfigDialog />` from `@/components/assistant-ui/elements/mcp-config.aui` lists connectors and custom servers with their connect, sign-in and remove controls, and has the add form. Pass an element as `children` to replace the trigger button. It does not render elicitation forms.
 
-export function ServerSettings() {
-  return (
-    <McpConfigDialog>
-      <button type="button">MCP servers</button>
-    </McpConfigDialog>
-  );
-}
-```
+## Your own server list
 
-Without `children`, `McpConfigDialog` supplies its own trigger. It lists connectors and custom servers, renders connection and auth actions, reports errors, and contains a custom server form. It needs a live manager in an ancestor and does not have a standalone props mode.
+```tsx title="app/settings/mcp/server-list.tsx"
+"use client";
 
-## Manager and server primitives
-
-`McpManagerPrimitive.Root` provides manager UI context and sets `data-mcp-hydrated` after persisted custom servers load. Its `Connectors` and `CustomServers` children must be render functions. Each call receives `{ server }` and supplies the matching `mcpServer` scope to nested server primitives.
-
-```tsx
 import {
   McpManagerPrimitive,
   McpServerPrimitive,
 } from "@assistant-ui/react-mcp";
 
-function ServerCard() {
-  return (
-    <McpServerPrimitive.Root>
-      <McpServerPrimitive.Icon />
-      <McpServerPrimitive.Name />
-      <McpServerPrimitive.Status />
-      <McpServerPrimitive.ConnectButton>Connect</McpServerPrimitive.ConnectButton>
-      <McpServerPrimitive.OAuthLink>Authorize</McpServerPrimitive.OAuthLink>
-      <McpServerPrimitive.DisconnectButton>Disconnect</McpServerPrimitive.DisconnectButton>
-      <McpServerPrimitive.RemoveButton>Remove</McpServerPrimitive.RemoveButton>
-      <McpServerPrimitive.Error />
+const ServerCard = () => (
+  <McpServerPrimitive.Root className="border p-3 data-[has-error]:border-red-500">
+    <McpServerPrimitive.Icon className="size-5" />
+    <McpServerPrimitive.Name /> <McpServerPrimitive.Status />
+    <McpServerPrimitive.Error role="alert" />
+    <McpServerPrimitive.ConnectButton>Connect</McpServerPrimitive.ConnectButton>
+    <McpServerPrimitive.OAuthLink>Sign in</McpServerPrimitive.OAuthLink>
+    <McpServerPrimitive.DisconnectButton>
+      Disconnect
+    </McpServerPrimitive.DisconnectButton>
+    <McpServerPrimitive.RemoveButton>Remove</McpServerPrimitive.RemoveButton>
+    <ul>
       <McpServerPrimitive.Tools>
-        {() => <McpServerPrimitive.ToolName />}
+        {(tool) => <li title={tool.description}>{tool.name}</li>}
       </McpServerPrimitive.Tools>
-    </McpServerPrimitive.Root>
-  );
-}
+    </ul>
+  </McpServerPrimitive.Root>
+);
 
-export function ServerList() {
-  return (
-    <McpManagerPrimitive.Root>
-      <McpManagerPrimitive.Connectors>
-        {({ server }) => <ServerCard key={server.id} />}
-      </McpManagerPrimitive.Connectors>
-      <McpManagerPrimitive.CustomServers>
-        {({ server }) => <ServerCard key={server.id} />}
-      </McpManagerPrimitive.CustomServers>
-      <McpManagerPrimitive.AddCustomTrigger>Add server</McpManagerPrimitive.AddCustomTrigger>
-    </McpManagerPrimitive.Root>
-  );
-}
+export const ServerList = () => (
+  <McpManagerPrimitive.Root>
+    <McpManagerPrimitive.Connectors>
+      {() => <ServerCard />}
+    </McpManagerPrimitive.Connectors>
+    <McpManagerPrimitive.CustomServers>
+      {() => <ServerCard />}
+    </McpManagerPrimitive.CustomServers>
+  </McpManagerPrimitive.Root>
+);
 ```
 
-`AddCustomTrigger` is only a button primitive. Pair it with local state to show an add form or use the copied dialog, which owns that composition. The server parts are:
+- `Connectors` and `CustomServers` take a render function, which receives `{ server }` if you need the state, and set the server scope for everything inside.
+- The buttons and the link render nothing in states where they do not apply. `RemoveButton` never shows for a connector. `Error` and `Icon` render nothing without content.
+- Style with `data-connection-state`, `data-kind` and `data-has-error` on `McpServerPrimitive.Root`, and `data-mcp-hydrated` on `McpManagerPrimitive.Root`.
+- For one known server outside a list, wrap the card in `<McpServerByIdProvider id="issues">`.
+- To let users connect only your connectors, leave out `CustomServers` and the add form.
 
-| Part | Behavior |
-|---|---|
-| `Root` | Sets `data-server-id`, `data-kind`, `data-connection-state`, and `data-has-error`. |
-| `Name` | Renders the current server name unless it has children. |
-| `Icon` | Renders an image from `icon`, or an overridden `src`, and nothing when neither exists. |
-| `Status` | Renders the connection state and sets `data-state`. |
-| `Error` | Renders the latest error message and nothing when there is no error. |
-| `ConnectButton` | Calls `connect()` and renders only for `disconnected`, `error`, or `authRequired`. |
-| `OAuthLink` | Opens `authorizationUrl`, or its `href` override, in a new tab and renders nothing without one. |
-| `DisconnectButton` | Calls `disconnect()` and renders only for `connected`, `connecting`, or `authPending`. |
-| `RemoveButton` | Calls `remove()` and renders only for a custom server. |
-| `Tools` | Calls its render function once per tool and renders nothing for an empty list. |
-| `ToolName` | Renders the current `Tools` item name and requires the `Tools` scope. |
+## The add form
 
-`McpServerPrimitive.useMcpServerTool()` returns the current `MCPToolInfo` inside `Tools`. For a fixed server outside an iteration primitive, wrap it in `McpServerByIdProvider id="..."` before rendering a `McpServerPrimitive.Root`.
+```tsx title="app/settings/mcp/add-server.tsx"
+"use client";
 
-## Add custom server form
+import {
+  McpAddFormPrimitive,
+  McpManagerPrimitive,
+} from "@assistant-ui/react-mcp";
+import { useState } from "react";
 
-`McpAddFormPrimitive.Root` owns a form draft. It validates a nonempty name, an HTTP or HTTPS URL, and a bearer token when bearer auth is selected. On success it calls `aui.mcp.addCustomServer(...)`, resets its state, and calls `onSubmitted(id)`.
+export function AddServer() {
+  const [open, setOpen] = useState(false);
+  const close = () => setOpen(false);
 
-```tsx
-import { McpAddFormPrimitive } from "@assistant-ui/react-mcp";
-
-export function AddServerForm({ onClose }: { onClose: () => void }) {
+  if (!open) {
+    return (
+      <McpManagerPrimitive.AddCustomTrigger onClick={() => setOpen(true)}>
+        Add server
+      </McpManagerPrimitive.AddCustomTrigger>
+    );
+  }
   return (
-    <McpAddFormPrimitive.Root onSubmitted={onClose} onCancel={onClose}>
-      <McpAddFormPrimitive.NameField />
-      <McpAddFormPrimitive.UrlField />
-      <McpAddFormPrimitive.AuthSelect />
+    <McpAddFormPrimitive.Root onSubmitted={close} onCancel={close}>
+      <label>
+        Name <McpAddFormPrimitive.NameField />
+      </label>
+      <label>
+        URL <McpAddFormPrimitive.UrlField />
+      </label>
+      <label>
+        Sign-in <McpAddFormPrimitive.AuthSelect />
+      </label>
       <McpAddFormPrimitive.AuthFields />
-      <McpAddFormPrimitive.Error />
+      <McpAddFormPrimitive.Error role="alert" />
+      <McpAddFormPrimitive.Submit>Add</McpAddFormPrimitive.Submit>
       <McpAddFormPrimitive.Cancel>Cancel</McpAddFormPrimitive.Cancel>
-      <McpAddFormPrimitive.Submit>Add server</McpAddFormPrimitive.Submit>
     </McpAddFormPrimitive.Root>
   );
 }
 ```
 
-| Part | Behavior |
-|---|---|
-| `Root` | Renders the form and accepts `onSubmitted(id)` and `onCancel`. |
-| `NameField` | Controlled text input for the display name. |
-| `UrlField` | Controlled URL input. |
-| `AuthSelect` | Controlled select for `oauth`, `bearer`, or `none`, defaulting to `oauth`. |
-| `AuthFields` | Default bearer token or OAuth scopes input. Its render function receives `{ authType }`. |
-| `Error` | Renders form validation or submit failure text. |
-| `Submit` | Submits the form and is disabled while it is submitting. |
-| `Cancel` | Resets the draft and calls `onCancel`. |
+`AddCustomTrigger` is only a button, so you keep the open state. `AuthSelect` starts on OAuth. `AuthFields` shows a token or scopes input to match it. To design those inputs yourself, pass it a render function that receives `{ authType }`, and place `McpAddFormPrimitive.BearerTokenField` or `ScopesField` inside so that they stay part of the form.
 
-The default OAuth scopes input splits spaces and commas into the `scopes` array. To replace the default inputs, pass an `AuthFields` render function that receives the current `authType`.
+The form checks the name, the address and the token. It cannot set `requireApproval`, `elicitation` or a client id. Call `aui.mcp.addCustomServer` for those.
 
-## State and hooks
+## Elicitation forms
 
-Use `useAuiState` for reactive state. `s.mcpServer` is only available inside a server provider or manager iteration. `McpElicitationPrimitive.Items`, `McpElicitationPrimitive.useMcpElicitation()`, and `McpElicitationPrimitive.useMcpElicitationField()` also require this same server scope.
+A connected server can ask the user for fields in the middle of a tool call, and the call waits until you answer. Render the open requests of every server near the composer:
 
-```tsx
-import { useAuiState } from "@assistant-ui/store";
-import { McpServerPrimitive } from "@assistant-ui/react-mcp";
+```tsx title="components/mcp-elicitations.tsx"
+"use client";
 
-export function ServerSummary() {
-  const hydrated = useAuiState((state) => state.mcp.isHydrated);
-  const connectionState = useAuiState((state) => state.mcpServer.connectionState);
-  const error = useAuiState((state) => state.mcpServer.lastError?.message ?? null);
-  return <p>{error ?? `${hydrated}: ${connectionState}`}</p>;
-}
+import {
+  McpElicitationPrimitive,
+  McpManagerPrimitive,
+  McpServerPrimitive,
+} from "@assistant-ui/react-mcp";
 
-export function ToolRow() {
-  const tool = McpServerPrimitive.useMcpServerTool();
-  return <span>{tool.name}</span>;
-}
+type FieldSchema = {
+  type?: string;
+  title?: string;
+  enum?: string[];
+};
+
+const Requests = () => (
+  <McpElicitationPrimitive.Items>
+    {() => (
+      <McpElicitationPrimitive.Root role="group">
+        <McpServerPrimitive.Name /> <McpElicitationPrimitive.Message />
+        <McpElicitationPrimitive.Fields>
+          {({ name, schema, value, setValue }) => {
+            const field = schema as FieldSchema;
+            const text = value == null ? "" : String(value);
+            return (
+              <label>
+                {field.title ?? name}
+                {field.type === "boolean" ? (
+                  <input
+                    type="checkbox"
+                    checked={value === true}
+                    onChange={(event) => setValue(event.target.checked)}
+                  />
+                ) : field.enum ? (
+                  <select
+                    value={text}
+                    onChange={(event) => setValue(event.target.value)}
+                  >
+                    {!field.enum.includes("") && <option value="" />}
+                    {field.enum.map((option) => (
+                      <option key={option}>{option}</option>
+                    ))}
+                  </select>
+                ) : (
+                  <input
+                    value={text}
+                    onChange={(event) => setValue(event.target.value)}
+                  />
+                )}
+              </label>
+            );
+          }}
+        </McpElicitationPrimitive.Fields>
+        <McpElicitationPrimitive.Error role="alert" />
+        <McpElicitationPrimitive.Accept>Send</McpElicitationPrimitive.Accept>
+        <McpElicitationPrimitive.Decline>
+          Decline
+        </McpElicitationPrimitive.Decline>
+        <McpElicitationPrimitive.Cancel>Cancel</McpElicitationPrimitive.Cancel>
+      </McpElicitationPrimitive.Root>
+    )}
+  </McpElicitationPrimitive.Items>
+);
+
+export const McpElicitations = () => (
+  <>
+    <McpManagerPrimitive.Connectors>
+      {() => <Requests />}
+    </McpManagerPrimitive.Connectors>
+    <McpManagerPrimitive.CustomServers>
+      {() => <Requests />}
+    </McpManagerPrimitive.CustomServers>
+  </>
+);
 ```
 
-Connection states are `disconnected`, `authRequired`, `authPending`, `connecting`, `connected`, and `error`. `McpServerPrimitive.Root` exposes the same value as `data-connection-state` for styling.
+- Numbers may stay text: a valid numeric string is converted. Booleans must be set as booleans.
+- An empty string counts as unanswered, unless the schema allows it.
+- `Accept` is disabled while a required field is missing or a value is invalid.
+
+If you do not want to build a form, set `elicitation: false` on the server.
+
+## Cards for single tools
+
+A toolkit entry cannot use the name of a connected MCP tool, because the manager already registers it and the duplicate throws. Branch in the thread's fallback instead:
+
+```tsx title="components/mcp-tool-card.tsx"
+"use client";
+
+import type { ToolCallMessagePartComponent } from "@assistant-ui/react";
+import { getMcpToolName } from "@assistant-ui/react-mcp";
+import { ToolFallback } from "@/components/assistant-ui/elements/tool-fallback.aui";
+
+const GET_ISSUE = getMcpToolName("issues", "get_issue");
+
+type Issue = { title: string };
+
+export const McpToolCard: ToolCallMessagePartComponent = (part) => {
+  const issue = part.result?.structuredContent as Issue | undefined;
+  if (part.toolName !== GET_ISSUE || !issue) return <ToolFallback {...part} />;
+  return <p>{issue.title}</p>;
+};
+```
+
+```tsx title="app/chat.tsx"
+import { Thread } from "@/components/assistant-ui/elements/thread.aui";
+import { McpToolCard } from "@/components/mcp-tool-card";
+
+export const Chat = () => <Thread components={{ ToolFallback: McpToolCard }} />;
+```
+
+Falling back to `ToolFallback` until there is a result keeps its Allow and Deny buttons. If you replace those too, the request arrives as `interrupt.payload` with `type: "mcp-tool-approval"`, `serverId`, `serverName`, `toolName` and `arguments`. Answer it with `resume({ approved: true })` or `resume({ approved: false })`.
+
+`result` is the raw MCP `CallToolResult`, and a tool error shows as `result.isError`.
