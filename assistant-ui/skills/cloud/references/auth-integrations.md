@@ -36,7 +36,7 @@ export const { handlers, signIn, signOut, auth } = NextAuth({
 
 Use the provider's account id here, not `user.id`: without a database adapter, Auth.js generates a new random `user.id` at every OAuth sign-in, so threads saved under it are gone from the list the next time the user signs in.
 
-The `jwt` callback gets `account` only at sign-in, so users who are already signed in have no id until they sign out and in again.
+The `jwt` callback gets `account` only at sign-in, so anyone who signed in before you added these callbacks has no id until they sign out and in again.
 
 With a database adapter, `user.id` stays the same. To keep JWT sessions, set `session: { strategy: "jwt" }` and `if (user) token.id = user.id` in the `jwt` callback.
 
