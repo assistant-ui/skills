@@ -119,6 +119,8 @@ await client.documents.delete(namespace, { ids: [threadId] });
 Buckets are named profile sections whose descriptions guide which memories land in each. A namespace exists once something is saved to it and `setBuckets` returns 404 before that, so set them after the user's first conversation. The call updates the buckets you send and leaves the others alone, so repeating it is safe. Then read only what an assistant needs.
 
 ```ts
+const namespace = "<the signed-in user's namespace>";
+
 await client.profiles.setBuckets(namespace, {
   buckets: {
     preferences: "How the user likes answers: tone, length, format, language",
