@@ -126,6 +126,7 @@ Changing the runtime later does not change the components, so start with the one
 | A custom streaming backend, resuming a reply after a reload, Python | [streaming](../streaming/SKILL.md) |
 | Users connect their own MCP servers | [react-mcp](../react-mcp/SKILL.md) |
 | Trace model calls | [observability](../observability/SKILL.md) |
+| Remember the user across conversations | [memory](../memory/SKILL.md) |
 | Vue or Nuxt | [vue](../vue/SKILL.md) |
 | Solid | [solid](../solid/SKILL.md) |
 | Svelte or SvelteKit | [svelte](../svelte/SKILL.md) |

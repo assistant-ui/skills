@@ -28,6 +28,7 @@
         "./skills/streaming",
         "./skills/cloud",
         "./skills/observability",
+        "./skills/memory",
         "./skills/vue",
         "./skills/solid",
         "./skills/svelte",

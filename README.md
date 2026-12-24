@@ -36,6 +36,7 @@ Agents load the right skill from its description. In Claude Code you can also ca
 | `/streaming` | Streaming protocols, custom backends, resumable streams, and Python |
 | `/cloud` | Assistant Cloud: saved threads, authorization, run reports, and scores |
 | `/observability` | Tracing with Langfuse, LangSmith, or Helicone, and trace views |
+| `/memory` | Remembering users across threads with supermemory, and a panel to see and forget it |
 | `/vue` | Vue and Nuxt |
 | `/solid` | Solid |
 | `/svelte` | Svelte and SvelteKit |
