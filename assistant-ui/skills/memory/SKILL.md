@@ -59,6 +59,7 @@ Namespaces allow letters, digits, `_`, `:` and `-`, up to 100 characters. Build 
 
 - The namespace comes from the request body or a module-level constant. Resolve it from the session inside the handler.
 - The memory panel keeps the previous user's chips after an account switch. Render it with `key={userId}` so it remounts, and add the organization id if the namespace has one.
+- The open chat stays after an account switch without a page load, and the next message saves it into the new user's memory. Key the component that calls `useChatRuntime` the same way.
 
 **Every request returns 401 with Auth.js**
 
