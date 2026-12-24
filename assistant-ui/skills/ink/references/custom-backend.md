@@ -1,12 +1,70 @@
-# Custom backend
+# Connect a backend
 
-An Ink process can call any reachable HTTP service. Choose whether the service owns only inference, local disk owns persistence, or the service owns thread metadata too. These are distinct boundaries.
+A terminal process has no page origin, so every URL is absolute. Read it from the environment, and send credentials in a header, since there are no browser cookies.
 
-## Inference through a chat adapter
+Contents: [AI SDK route](#ai-sdk-route) | [Data stream](#data-stream) | [Your own adapter](#your-own-adapter) | [Threads on a server](#threads-on-a-server) | [Errors and exit](#errors-and-exit)
 
-`useLocalRuntime` needs a `ChatModelAdapter`. Its `run` generator receives messages and an abort signal, then yields progressively fuller assistant content. This suits a terminal specific protocol or an existing service that does not speak the AI SDK UI message stream.
+## AI SDK route
 
-```ts
+The route is the same one a web app uses, see [setup](../../setup/references/ai-sdk.md). Host it in a server project.
+
+```tsx title="src/app.tsx"
+import { AssistantRuntimeProvider } from "@assistant-ui/react-ink";
+import { AssistantChatTransport, useChatRuntime } from "@assistant-ui/ai-sdk";
+import { getToken } from "./auth.js";
+import { Thread } from "./thread.js";
+
+const transport = new AssistantChatTransport({
+  api: `${process.env["AGENT_URL"] ?? "http://localhost:3000"}/api/chat`,
+  headers: async () => ({ Authorization: `Bearer ${await getToken()}` }),
+});
+
+export function App() {
+  const runtime = useChatRuntime({ transport });
+
+  return (
+    <AssistantRuntimeProvider runtime={runtime}>
+      <Thread />
+    </AssistantRuntimeProvider>
+  );
+}
+```
+
+Tools of the toolkit run in the terminal, and their results are sent back only with `sendAutomaticallyWhen`. See [hooks](./hooks.md#tools).
+
+## Data stream
+
+For a backend that uses `assistant-stream`, in TypeScript or Python:
+
+```bash
+npm install @assistant-ui/react-data-stream
+```
+
+```tsx title="src/app.tsx"
+import { AssistantRuntimeProvider } from "@assistant-ui/react-ink";
+import { useDataStreamRuntime } from "@assistant-ui/react-data-stream";
+import { Thread } from "./thread.js";
+
+export function App() {
+  const runtime = useDataStreamRuntime({
+    api: "http://localhost:8000/api/chat",
+  });
+
+  return (
+    <AssistantRuntimeProvider runtime={runtime}>
+      <Thread />
+    </AssistantRuntimeProvider>
+  );
+}
+```
+
+It runs toolkit tools, sends approvals back and detects the format from the response headers, which Node can always read. The server side is in [streaming](../../streaming/references/data-stream.md).
+
+## Your own adapter
+
+For any other format, write a `ChatModelAdapter`. `run` yields the whole content so far, not the new piece.
+
+```ts title="src/chat-adapter.ts"
 import type { ChatModelAdapter } from "@assistant-ui/react-ink";
 
 export const chatAdapter: ChatModelAdapter = {
@@ -17,68 +75,82 @@ export const chatAdapter: ChatModelAdapter = {
       body: JSON.stringify({ messages }),
       signal: abortSignal,
     });
-    const reader = response.body?.getReader();
-    if (!reader) throw new Error("Expected a streaming response.");
-    const decoder = new TextDecoder();
+    if (!response.ok || !response.body) {
+      throw new Error(`The backend answered ${response.status}`);
+    }
+
     let text = "";
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      text += decoder.decode(value, { stream: true });
+    const decoder = new TextDecoder();
+    for await (const chunk of response.body) {
+      text += decoder.decode(chunk, { stream: true });
       yield { content: [{ type: "text", text }] };
     }
   },
 };
 ```
 
-This leaves thread metadata and messages in process memory. It is the simplest choice for one run of a CLI. Respect `abortSignal` so `ComposerPrimitive.Cancel` can stop the request.
+```tsx title="src/app.tsx"
+import {
+  AssistantRuntimeProvider,
+  useLocalRuntime,
+} from "@assistant-ui/react-ink";
+import { chatAdapter } from "./chat-adapter.js";
+import { Thread } from "./thread.js";
 
-## AI SDK transport
+export function App() {
+  const runtime = useLocalRuntime(chatAdapter);
 
-When the service already exposes an AI SDK v7 UI message stream, prefer `useChatRuntime` and `AssistantChatTransport`. The client needs an absolute endpoint URL because Ink has no browser origin.
-
-```tsx
-import { AssistantRuntimeProvider } from "@assistant-ui/react-ink";
-import { AssistantChatTransport, useChatRuntime } from "@assistant-ui/ai-sdk";
-
-const api = "https://api.example.com/api/chat";
-
-export function Runtime({ children }: { children: React.ReactNode }) {
-  const runtime = useChatRuntime({
-    transport: new AssistantChatTransport({ api }),
-  });
-  return <AssistantRuntimeProvider runtime={runtime}>{children}</AssistantRuntimeProvider>;
+  return (
+    <AssistantRuntimeProvider runtime={runtime}>
+      <Thread />
+    </AssistantRuntimeProvider>
+  );
 }
 ```
 
-The transport forwards system messages and frontend tools to the backend. Consume those with `frontendTools` in the AI SDK route when terminal tools must be callable by the model.
+- Pass `abortSignal` on. Without it, Stop ends the display but not the request.
+- The runtime does not run tools here. `context.tools` holds them. Your adapter calls `execute` and yields the tool call again with a `result`. If you need more than a simple tool, use one of the runtimes above, or an in-process agent as in [SKILL.md](../SKILL.md).
+- An adapter written for the web works unchanged once its URL is absolute.
 
-## Backend owned thread metadata
+The full contract is in [runtime](../../runtime/references/local-runtime.md).
 
-Implement `RemoteThreadListAdapter` with `list`, `initialize`, `rename`, `archive`, `unarchive`, `delete`, `fetch`, and `generateTitle`. It maps remote ids and statuses to assistant-ui's thread list. Use it with `useRemoteThreadListRuntime`, whose local runtime hook remains responsible for the current thread's message runtime.
+## Threads on a server
 
-```tsx
+`useRemoteThreadListRuntime` wraps any of the runtimes above and takes the thread list from your backend:
+
+```tsx title="src/app.tsx"
 import {
+  AssistantRuntimeProvider,
   useLocalRuntime,
   useRemoteThreadListRuntime,
 } from "@assistant-ui/react-ink";
+import { chatAdapter } from "./chat-adapter.js";
+import { threadListAdapter } from "./thread-list-adapter.js";
+import { Thread } from "./thread.js";
 
-export function useAppRuntime() {
-  return useRemoteThreadListRuntime({
+export function App() {
+  const runtime = useRemoteThreadListRuntime({
+    adapter: threadListAdapter,
     runtimeHook: () => useLocalRuntime(chatAdapter),
-    adapter: remoteThreadListAdapter,
   });
+
+  return (
+    <AssistantRuntimeProvider runtime={runtime}>
+      <Thread />
+    </AssistantRuntimeProvider>
+  );
 }
 ```
 
-`list` returns regular and archived thread records. `initialize(localId)` creates a server record and returns its `remoteId`. `rename`, archive actions, and `delete` persist user actions. `fetch` retrieves one record. `generateTitle(remoteId, unstable_messages)` returns an assistant stream with the resulting title.
+`threadListAdapter` is a `RemoteThreadListAdapter`, the same object as on the web. The thread list alone does not store messages: the adapter also has to supply a history adapter. Both are in [remote adapter](../../thread-list/references/remote-adapter.md). For Assistant Cloud, use the adapter from `useCloudThreadListAdapter({ cloud })`.
 
-Remote metadata persistence does not automatically replace local message storage. Add a thread history adapter or hydrate the per thread runtime from your service when the service must own the full transcript.
+| Need | Use |
+| --- | --- |
+| Threads can disappear on exit | The runtime alone |
+| One user on one machine | `createFileStorageAdapter`, see [adapters](./adapters.md#threads-on-disk) |
+| Several machines or users | A `RemoteThreadListAdapter` for your backend |
 
-## Storage decision
+## Errors and exit
 
-- Use `ChatModelAdapter` when only inference crosses the network.
-- Use `createFileStorageAdapter` when one terminal process needs durable local transcripts.
-- Use `RemoteThreadListAdapter` when users, sessions, or concurrent processes need shared thread metadata.
-
-The file adapter is not a multi process database. Do not point several active CLIs at the same directory and expect conflict free metadata updates.
+- A failed request marks the assistant message as incomplete. It is visible only if the message renders `ErrorPrimitive`.
+- Ctrl C ends the app through Ink. To leave from code, call `exit()` from Ink's `useApp()`. An open request can keep the process alive, so cancel the run first with `aui.thread.cancelRun()`.

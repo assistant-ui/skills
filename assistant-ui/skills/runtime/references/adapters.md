@@ -1,343 +1,270 @@
-# Runtime Adapters
+# Adapters
 
-Optional capability adapters registered on the runtime's `adapters` map: attachments, feedback, text to speech, dictation, suggestions, and thread history persistence. Realtime duplex voice uses the same map under `adapters.voice`; see [voice.md](./voice.md).
+An adapter adds one capability to a runtime. Pass it under `adapters`, and the matching flag in `s.thread.capabilities` turns on, along with the controls that read it.
 
 ## Contents
 
-- [The adapters map](#the-adapters-map)
-- [Attachment adapters](#attachment-adapters)
-- [Built-in attachment adapters](#built-in-attachment-adapters)
-- [Custom attachment adapter](#custom-attachment-adapter)
-- [CloudFileAttachmentAdapter](#cloudfileattachmentadapter)
-- [Attachment error handling](#attachment-error-handling)
-- [Feedback adapter](#feedback-adapter)
-- [Text to speech](#text-to-speech)
-- [Custom TTS adapter](#custom-tts-adapter)
+- [Which runtime takes which adapter](#which-runtime-takes-which-adapter)
+- [Attachments](#attachments)
+- [History](#history)
+- [Feedback](#feedback)
+- [Follow-up suggestions](#follow-up-suggestions)
+- [Read aloud](#read-aloud)
 - [Dictation](#dictation)
-- [Custom dictation adapter](#custom-dictation-adapter)
-- [Suggestion adapter](#suggestion-adapter)
-- [Thread history adapter](#thread-history-adapter)
 
-## The adapters map
+## Which runtime takes which adapter
 
-Every adapter is registered under a named key on the runtime's `adapters` option. The same map works across `useChatRuntime`, `useLocalRuntime`, and `useExternalStoreRuntime`; each runtime turns on the matching UI surface only for the adapters it was given (see the [support matrix](https://www.assistant-ui.com/docs/runtimes/concepts/adapters#support-matrix) for which adapters each runtime layer exposes).
+| Key | `useLocalRuntime` | `useChatRuntime` (AI SDK) | `useExternalStoreRuntime` | Without it |
+| --- | --- | --- | --- | --- |
+| `attachments` | Yes | Yes, with a default that accepts any file and inlines it | Yes | Adding a file fails with `no-adapter` |
+| `history` | Yes | Only through a thread list adapter, with `withFormat` | No, load and save through your store | Messages are lost on reload |
+| `feedback` | Yes | Yes | Yes | The installed `Thread` hides the thumbs |
+| `suggestion` | Yes | Yes | No, pass `suggestions` from your state | No generated follow-ups |
+| `speech` | Yes | Yes | Yes | `ActionBarPrimitive.Speak` is disabled |
+| `dictation` | Yes | Yes | Yes | The installed `Thread` hides the microphone |
+| `voice` | Yes | Yes | Yes | See [voice](./voice.md) |
 
-```ts
-import { useChatRuntime } from "@assistant-ui/ai-sdk";
+Create adapters at module scope or in `useMemo`. Framework runtimes differ in detail; the [support matrix](https://www.assistant-ui.com/docs/concepts/adapters) lists them.
 
-const runtime = useChatRuntime({
-  adapters: {
-    attachments: /* AttachmentAdapter */,
-    speech: /* SpeechSynthesisAdapter */,
-    dictation: /* DictationAdapter */,
-    feedback: /* FeedbackAdapter */,
-    suggestion: /* SuggestionAdapter */,
-    history: /* ThreadHistoryAdapter, LocalRuntime-based runtimes only */,
-  },
-});
+## Attachments
+
+The built-in adapters inline the file into the message, which suits small images and text files:
+
+```ts title="lib/inline-attachments.ts"
+import {
+  CompositeAttachmentAdapter,
+  SimpleImageAttachmentAdapter,
+  SimpleTextAttachmentAdapter,
+} from "@assistant-ui/react";
+
+export const inlineAttachments = new CompositeAttachmentAdapter([
+  new SimpleImageAttachmentAdapter(),
+  new SimpleTextAttachmentAdapter(),
+]);
 ```
 
-## Attachment adapters
+`CompositeAttachmentAdapter` sends each file to the first adapter whose `accept` matches. One that accepts `"*"` must come last.
 
-An `AttachmentAdapter` controls which files the composer accepts and how they become message content.
+For larger files or saved conversations, upload to storage and put a URL in the message:
 
-```ts
-import type { AttachmentAdapter, PendingAttachment, CompleteAttachment, Attachment } from "@assistant-ui/react";
+```ts title="lib/upload-attachments.ts"
+import type { AttachmentAdapter } from "@assistant-ui/react";
 
-type AttachmentAdapter = {
-  accept: string;
-  add: (state: { file: File }) => Promise<PendingAttachment> | AsyncGenerator<PendingAttachment, void>;
-  send: (attachment: PendingAttachment) => Promise<CompleteAttachment>;
-  remove?: (attachment: Attachment) => Promise<void>;
+const uploads = new Map<string, string>();
+
+export const uploadAttachments: AttachmentAdapter = {
+  accept: "image/*,application/pdf",
+
+  async *add({ file }) {
+    const id = crypto.randomUUID();
+    const base = {
+      id,
+      type: file.type.startsWith("image/") ? "image" : "document",
+      name: file.name,
+      contentType: file.type,
+      file,
+    };
+    yield {
+      ...base,
+      status: { type: "running", reason: "uploading", progress: 0 },
+    };
+
+    const body = new FormData();
+    body.append("file", file);
+    const response = await fetch("/api/upload", { method: "POST", body });
+    if (!response.ok) throw new Error("The upload failed");
+    const { url } = (await response.json()) as { url: string };
+    uploads.set(id, url);
+
+    yield {
+      ...base,
+      status: { type: "requires-action", reason: "composer-send" },
+    };
+  },
+
+  async send(attachment) {
+    const url = uploads.get(attachment.id)!;
+    return {
+      ...attachment,
+      status: { type: "complete" },
+      content: [
+        attachment.type === "image"
+          ? { type: "image", image: url }
+          : {
+              type: "file",
+              data: url,
+              mimeType: attachment.contentType ?? "application/octet-stream",
+              filename: attachment.name,
+            },
+      ],
+    };
+  },
+
+  async remove(attachment) {
+    uploads.delete(attachment.id);
+  },
 };
 ```
 
-`accept` is a MIME filter (`"image/*"`, `"image/jpeg,image/png"`, or `"*"`). `add` runs when the user picks a file and returns a `PendingAttachment` with `status: { type: "requires-action", reason: "composer-send" }`, holding the file before send. `send` runs at composer send time, finalizes the upload, and resolves to a `CompleteAttachment` with `status: { type: "complete" }` and the `content` array that becomes part of the message. `remove` is optional cleanup when the user removes the attachment before sending. When `add` is an async generator it can yield intermediate `{ type: "running", reason: "uploading", progress }` states before the final `requires-action`, which is how upload progress bars work without holding the whole file as base64 in memory.
+- `add` runs when a file is picked, `send` when the message goes out, `remove` when the user takes the file out before sending. `add` may also return a single attachment from a plain async function.
+- Every yield of one `add` needs the same `id`; others are ignored.
+- `requires-action` with `composer-send` means ready. The user can press send while an upload still runs: the message waits for it, and stopping returns the draft.
+- What reaches the model is the `content` returned by `send`. The model must be able to open the URL later, so do not store a short-lived signed URL.
+- `accept` takes MIME types, `image/*` and extensions such as `.pdf`, separated by commas.
+- `CloudFileAttachmentAdapter` stores files in Assistant Cloud. With `cloud` on the runtime it is set up for you.
 
-## Built-in attachment adapters
+A failed `addAttachment` rejects and also raises an event, which is the place for a toast:
 
-`SimpleImageAttachmentAdapter` accepts `image/*` and converts files to data URLs; `SimpleTextAttachmentAdapter` accepts text files and wraps their content; `CompositeAttachmentAdapter` combines several and routes each file to the first whose `accept` matches.
-
-```ts
-import { CompositeAttachmentAdapter, SimpleImageAttachmentAdapter, SimpleTextAttachmentAdapter } from "@assistant-ui/react";
-
-const runtime = useChatRuntime({
-  adapters: {
-    attachments: new CompositeAttachmentAdapter([
-      new SimpleImageAttachmentAdapter(),
-      new SimpleTextAttachmentAdapter(),
-    ]),
-  },
-});
-```
-
-## Custom attachment adapter
-
-Implement `AttachmentAdapter` to control validation and the content shape. A vision adapter that rejects oversized images and emits an inline image content part:
-
-```ts
-class VisionImageAdapter implements AttachmentAdapter {
-  accept = "image/jpeg,image/png,image/webp,image/gif";
-
-  async add({ file }: { file: File }): Promise<PendingAttachment> {
-    if (file.size > 20 * 1024 * 1024) throw new Error("Image size exceeds 20MB limit");
-    return { id: crypto.randomUUID(), type: "image", name: file.name, file, status: { type: "requires-action", reason: "composer-send" } };
-  }
-
-  async send(attachment: PendingAttachment): Promise<CompleteAttachment> {
-    const image = await new Promise<string>((resolve, reject) => {
-      const reader = new FileReader();
-      reader.onload = () => resolve(reader.result as string);
-      reader.onerror = reject;
-      reader.readAsDataURL(attachment.file!);
-    });
-    return { ...attachment, status: { type: "complete" }, content: [{ type: "image", image }] };
-  }
-
-  async remove(): Promise<void> {}
-}
-```
-
-## CloudFileAttachmentAdapter
-
-`CloudFileAttachmentAdapter` stores attachments in assistant-ui Cloud. Pass an `AssistantCloud` instance; it supplies its own `accept`, `add`, `send`, and `remove`.
-
-```ts
-import { CloudFileAttachmentAdapter } from "@assistant-ui/react";
-import { AssistantCloud } from "assistant-cloud";
-
-const cloud = new AssistantCloud({ baseUrl: process.env.NEXT_PUBLIC_ASSISTANT_BASE_URL });
-
-const runtime = useChatRuntime({
-  adapters: { attachments: new CloudFileAttachmentAdapter(cloud) },
-});
-```
-
-## Attachment error handling
-
-Failures surface as the `composer.attachmentAddError` event rather than throwing into the render tree.
-
-```tsx
+```tsx title="components/attachment-errors.tsx"
 import { useAuiEvent } from "@assistant-ui/react";
+import { toast } from "sonner";
 
-function AttachmentErrorToast() {
-  useAuiEvent("composer.attachmentAddError", ({ reason, message, error }) => {
-    if (reason === "not-accepted") toast.error("This file type is not supported.");
-    else if (reason === "no-adapter") toast.error("Attachments are not configured for this composer.");
-    else {
-      if (error) console.error(error);
-      toast.error(message || "Attachment failed to upload.");
-    }
+const TEXT = {
+  "no-adapter": "Files are not supported here.",
+  "not-accepted": "This file type is not supported.",
+  "adapter-error": "The upload failed.",
+};
+
+export function AttachmentErrors() {
+  useAuiEvent("composer.attachmentAddError", ({ reason }) => {
+    toast.error(TEXT[reason]);
   });
   return null;
 }
 ```
 
-`no-adapter` means no `AttachmentAdapter` was configured, `not-accepted` means the file type did not match `adapter.accept`, and `adapter-error` means `add()` threw or returned an error status.
+If `send` fails, the message is not sent. The draft comes back with that attachment in status `incomplete`.
 
-## Feedback adapter
+Storage providers and the server route are in [custom attachment uploads](https://www.assistant-ui.com/docs/integrations/attachments/custom-adapter).
 
-A `FeedbackAdapter` records thumbs up and thumbs down on assistant messages. When present, message bubbles render feedback buttons.
+## History
 
-```ts
+`ThreadHistoryAdapter` loads and saves the messages of one thread. [local-runtime](./local-runtime.md#save-the-conversation) has a complete one.
+
+| Method | Called |
+| --- | --- |
+| `load()` | Once when the thread opens. Returns `{ messages, headId? }`. |
+| `append(item)` | For each finished message, with its `parentId`. |
+| `update(item)` | To rewrite a stored message, for example a reply that waited for an approval. Treat it as an upsert. |
+| `delete(items)` | When the user deletes a message. Deleting a missing one must succeed. |
+| `resume(options)` | When `load` returned `unstable_resume: true`. Yields the rest of a running reply. |
+| `withFormat(format)` | By `useChatRuntime`, which stores AI SDK messages and calls nothing else. Without it, that runtime throws. |
+
+A history adapter for `useChatRuntime` puts the real work in `withFormat`, see [remote adapter](../../thread-list/references/remote-adapter.md#a-complete-adapter). Return it from `unstable_useAdapters` of a thread list adapter, even for a single conversation: passed straight to `useChatRuntime`, it saves messages but never loads them. For `useLocalRuntime` with several threads, do the same.
+
+## Feedback
+
+```ts title="lib/feedback.ts"
 import type { FeedbackAdapter } from "@assistant-ui/react";
 
-type FeedbackAdapter = {
-  submit: (feedback: { type: "positive" | "negative"; message: ThreadMessage }) => Promise<void>;
-};
-
-const feedbackAdapter: FeedbackAdapter = {
-  async submit({ type, message }) {
-    await fetch("/api/feedback", {
+export const feedback: FeedbackAdapter = {
+  submit({ message, type, comment }) {
+    void fetch("/api/feedback", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ messageId: message.id, rating: type }),
+      body: JSON.stringify({ messageId: message.id, type, comment }),
     });
   },
 };
-
-const runtime = useChatRuntime({ adapters: { feedback: feedbackAdapter } });
 ```
 
-Trigger it from the UI with `aui.message.submitFeedback({ type: "positive" | "negative" })`, or the `ActionBarPrimitive.FeedbackPositive` / `FeedbackNegative` primitives. `adapters.feedback` being present is what turns `capabilities.feedback` on; there is no separate option.
+`type` is `"positive"` or `"negative"`. The rating shows at once and `submit` is not awaited, so handle failures inside it. From code: `aui.message.submitFeedback({ type: "negative", comment })`. The current rating is `s.message.metadata.submittedFeedback`.
 
-## Text to speech
+## Follow-up suggestions
 
-Register a `SpeechSynthesisAdapter` under `adapters.speech`. The built-in `WebSpeechSynthesisAdapter` uses the browser's native Web Speech API.
+A suggestion adapter proposes the next prompts after each reply.
 
-```ts
-import { WebSpeechSynthesisAdapter } from "@assistant-ui/react";
+```ts title="lib/follow-ups.ts"
+import { createSuggestionAdapter } from "@assistant-ui/react";
 
-const runtime = useChatRuntime({ adapters: { speech: new WebSpeechSynthesisAdapter() } });
+export const followUps = createSuggestionAdapter({
+  count: 3,
+  complete: async ({ prompt, signal }) => {
+    const response = await fetch("/api/follow-ups", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ prompt }),
+      ...(signal && { signal }),
+    });
+    const { lines } = (await response.json()) as { lines: string[] };
+    return lines;
+  },
+});
 ```
 
-`ActionBarPrimitive.Speak` is disabled automatically when no speech adapter is configured. Toggle speak and stop buttons off the message's `speech` state, which is `undefined` unless this message is the one being spoken.
+Pass it as `adapters: { suggestion: followUps }`. `complete` gets a ready prompt built from the last 10 messages and returns one prompt per entry. For your own logic, implement `generate({ messages, signal })`, which returns or yields `{ prompt, title?, label? }[]`. Results are in `s.thread.suggestions` and render through `ThreadPrimitive.Suggestions`. Fixed prompts for an empty chat need no adapter: `AuiConfig({ suggestions: Suggestions([...]) })`.
 
-```tsx
-import { ActionBarPrimitive, AuiIf } from "@assistant-ui/react";
-import { AudioLinesIcon, StopCircleIcon } from "lucide-react";
+## Read aloud
 
-const AssistantActionBar = () => (
-  <ActionBarPrimitive.Root>
-    <AuiIf condition={(s) => s.message.speech == null}>
-      <ActionBarPrimitive.Speak><AudioLinesIcon /></ActionBarPrimitive.Speak>
-    </AuiIf>
-    <AuiIf condition={(s) => s.message.speech != null}>
-      <ActionBarPrimitive.StopSpeaking><StopCircleIcon /></ActionBarPrimitive.StopSpeaking>
-    </AuiIf>
-    <ActionBarPrimitive.Copy />
-  </ActionBarPrimitive.Root>
-);
-```
+`new WebSpeechSynthesisAdapter()` uses the browser's voices. `ActionBarPrimitive.Speak` starts reading, `StopSpeaking` ends it, and `s.message.speech` is set while the message is being read. For another provider, implement `speak(text)`:
 
-## Custom TTS adapter
-
-The interface is one `speak` method returning an `Utterance` with a live `status`, `cancel`, and `subscribe`.
-
-```ts
+```ts title="lib/tts.ts"
 import type { SpeechSynthesisAdapter } from "@assistant-ui/react";
 
-export class CustomTTSAdapter implements SpeechSynthesisAdapter {
-  constructor(private apiUrl: string) {}
-
-  speak(text: string): SpeechSynthesisAdapter.Utterance {
-    const subscribers = new Set<() => void>();
-    let status: SpeechSynthesisAdapter.Status = { type: "starting" };
-    let audio: HTMLAudioElement | null = null;
-    const notify = () => subscribers.forEach((cb) => cb());
-    const finish = (reason: "finished" | "cancelled" | "error", error?: unknown) => {
-      if (status.type === "ended") return;
-      status = { type: "ended", reason, error };
-      notify();
+export const tts: SpeechSynthesisAdapter = {
+  speak(text) {
+    const listeners = new Set<() => void>();
+    const audio = new Audio();
+    const utterance: SpeechSynthesisAdapter.Utterance = {
+      status: { type: "starting" },
+      cancel: () => {
+        audio.pause();
+        end("cancelled");
+      },
+      subscribe: (listener) => {
+        listeners.add(listener);
+        return () => void listeners.delete(listener);
+      },
     };
-
-    fetch(this.apiUrl, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ text }) })
-      .then((res) => res.blob())
-      .then((blob) => {
-        audio = new Audio(URL.createObjectURL(blob));
-        status = { type: "running" };
-        notify();
-        audio.onended = () => finish("finished");
-        audio.onerror = (e) => finish("error", e);
-        audio.play().catch((err) => finish("error", err));
-      })
-      .catch((err) => finish("error", err));
-
-    return {
-      get status() { return status; },
-      cancel: () => { audio?.pause(); finish("cancelled"); },
-      subscribe: (cb) => { subscribers.add(cb); return () => subscribers.delete(cb); },
+    const set = (status: SpeechSynthesisAdapter.Status) => {
+      if (utterance.status.type === "ended") return;
+      utterance.status = status;
+      for (const listener of listeners) listener();
     };
-  }
-}
+    const end = (reason: "finished" | "cancelled" | "error", error?: unknown) =>
+      set({ type: "ended", reason, error });
+
+    audio.onended = () => end("finished");
+    audio.onerror = () => end("error", audio.error);
+    void (async () => {
+      const response = await fetch("/api/tts", { method: "POST", body: text });
+      if (!response.ok) throw new Error(`TTS failed: ${response.status}`);
+      audio.src = URL.createObjectURL(await response.blob());
+      if (utterance.status.type === "ended") return;
+      await audio.play();
+      set({ type: "running" });
+    })().catch((error) => end("error", error));
+
+    return utterance;
+  },
+};
 ```
 
-Register it under `adapters.speech` exactly like the built-in adapter. Use the same shape for any provider TTS; keep the server route responsible for API keys, the adapter only needs a URL that returns audio bytes.
+The controls stay in the reading state until `status` is `ended` and the listeners were called, so report every way it can stop.
 
 ## Dictation
 
-Register a `DictationAdapter` under `adapters.dictation` for speech to text. The built-in `WebSpeechDictationAdapter` wraps the browser's Web Speech recognition API and works in Chrome, Edge, and Safari.
+`new WebSpeechDictationAdapter()` writes speech into the composer through the browser's recognition, in Chrome, Edge and Safari. Options are `language`, `continuous` and `interimResults`. The API does not exist during server rendering, so decide on support after hydration:
 
-```ts
+```tsx title="hooks/use-dictation-adapter.ts"
 import { WebSpeechDictationAdapter } from "@assistant-ui/react";
+import { useMemo, useSyncExternalStore } from "react";
 
-const runtime = useChatRuntime({
-  adapters: {
-    dictation: new WebSpeechDictationAdapter({ language: "en-US", continuous: true, interimResults: true }),
-  },
-});
+const never = () => () => {};
 
-if (WebSpeechDictationAdapter.isSupported()) {
-  // dictation available
-}
-```
-
-`ComposerPrimitive.Dictate` starts a session and is disabled when no dictation adapter is configured; pair it with `ComposerPrimitive.StopDictation`. Both read `composer.dictation`, which is `undefined` when not dictating.
-
-```tsx
-import { AuiIf, ComposerPrimitive } from "@assistant-ui/react";
-import { MicIcon, SquareIcon } from "lucide-react";
-
-function DictationButton() {
-  return (
-    <>
-      <AuiIf condition={(s) => s.composer.dictation == null}>
-        <ComposerPrimitive.Dictate><MicIcon /></ComposerPrimitive.Dictate>
-      </AuiIf>
-      <AuiIf condition={(s) => s.composer.dictation != null}>
-        <ComposerPrimitive.StopDictation><SquareIcon className="animate-pulse" /></ComposerPrimitive.StopDictation>
-      </AuiIf>
-    </>
+export function useDictationAdapter() {
+  const supported = useSyncExternalStore(
+    never,
+    WebSpeechDictationAdapter.isSupported,
+    () => false,
+  );
+  return useMemo(
+    () => (supported ? new WebSpeechDictationAdapter() : undefined),
+    [supported],
   );
 }
 ```
 
-## Custom dictation adapter
-
-`listen()` starts a session; the session reports `status`, accepts `stop` / `cancel`, and emits speech events through three `on*` methods.
-
-```ts
-import type { DictationAdapter } from "@assistant-ui/react";
-
-type DictationAdapter = {
-  listen: () => DictationAdapter.Session;
-  disableInputDuringDictation?: boolean;
-};
-
-// Session.onSpeech receives { transcript, isFinal? }: isFinal true commits text to
-// the input, isFinal false shows it as a preview later results replace.
-```
-
-Set `disableInputDuringDictation = true` when the provider returns cumulative transcripts that would conflict with simultaneous typing; the ElevenLabs Scribe adapter (`npx assistant-ui create my-app -e with-elevenlabs-scribe`) does this and registers the same way as `WebSpeechDictationAdapter`. For server-side transcription, record audio in the adapter with `MediaRecorder`, POST the blob to a route that calls the AI SDK's `transcribe`, and emit one final `isFinal: true` result; keep the same `Session` surface for a streaming provider that emits partials instead.
-
-## Suggestion adapter
-
-A `SuggestionAdapter` generates follow-up prompts, either as a Promise or an async generator for incremental delivery.
-
-```ts
-import type { SuggestionAdapter } from "@assistant-ui/react";
-
-type SuggestionAdapter = {
-  generate: (options: { messages: readonly ThreadMessage[] }) => AsyncGenerator<{ prompt: string }[]>;
-};
-
-const runtime = useChatRuntime({
-  adapters: {
-    suggestion: {
-      async *generate({ messages }) {
-        const last = messages.at(-1);
-        if (!last) return;
-        const response = await fetch("/api/suggestions", { method: "POST", body: JSON.stringify(last) });
-        yield (await response.json()).suggestions;
-      },
-    },
-  },
-});
-```
-
-Read the generated entries in the UI through `thread.suggestions`.
-
-## Thread history adapter
-
-A `ThreadHistoryAdapter` persists and restores per-thread messages, used by `LocalRuntime` and the framework adapters built on it.
-
-```ts
-type ThreadHistoryAdapter = {
-  load: () => Promise<{ messages: { parentId: string | null; message: ThreadMessage }[] }>;
-  append: (item: { parentId: string | null; message: ThreadMessage }) => Promise<void>;
-  resume?: (input: { messages: ThreadMessage[] }) => Promise<ReadableStream | undefined>;
-  withFormat?: <Fmt>(fmt: Fmt) => ThreadHistoryAdapter;
-};
-```
-
-`load` runs when a thread opens, `append` runs after each message completes, and `resume` follows the same shape as a model run to restore an in-progress generation. `useChatRuntime` (`@assistant-ui/ai-sdk`) requires `withFormat` so messages round-trip as AI SDK `UIMessage` objects; an adapter without it throws at runtime in that path. `ExternalStoreRuntime` does not use a history adapter at all, since you already own the message array; persist through your own store instead.
-
-```ts
-const runtime = useLocalRuntime(chatModelAdapter, { adapters: { history: myHistoryAdapter } });
-```
-
-## Related
-
-- [local-runtime.md](./local-runtime.md) -- the runtime these adapters mount on
-- [external-store.md](./external-store.md) -- the same adapters on `ExternalStoreRuntime`, minus `history`
-- [voice.md](./voice.md) -- realtime duplex voice via `adapters.voice`
+- `ComposerPrimitive.Dictate` and `ComposerPrimitive.StopDictation` are the controls; `s.composer.dictation` is set while listening.
+- `s.composer.lastDictationEnd` says how the last session ended. Its `error.code` is the browser's code, such as `not-allowed` for a blocked microphone.
+- For your own provider, implement `listen()`, which returns a session with `status`, `stop()`, `cancel()` and three subscriptions. Results from `onSpeech` with `isFinal: false` are a preview that the next one replaces; others are committed to the input. Set `disableInputDuringDictation` when the provider sends the whole transcript again each time. The [dictation guide](https://www.assistant-ui.com/docs/guides/dictation) has a complete server-side version.

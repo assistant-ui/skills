@@ -1,145 +1,137 @@
 # MCP Apps
 
-An MCP Apps server ships a UI resource alongside a tool: a self-contained HTML widget the chat host renders inline when the tool is called. assistant-ui mounts it in a sandboxed cross-origin iframe and runs a JSON-RPC bridge over `postMessage`, so the widget can call tools, send messages, request a display mode, and read host context.
+An MCP server can attach a widget to a tool: an HTML resource with a `ui://` address. assistant-ui renders it in the thread, in a sandboxed iframe on its own origin, and connects it to the host with a JSON-RPC bridge. This builds on [mcp-server.md](./mcp-server.md): the model already reaches the server through your route.
 
-The renderer only acts on resource URIs that start with `ui://`. A tool whose `resourceUri` uses another scheme falls through to your regular tool UI.
+- [How a call becomes a widget](#how-a-call-becomes-a-widget)
+- [Set it up](#set-it-up)
+- [Renderer options](#renderer-options)
+- [Handlers](#handlers)
+- [One app at a time with forPart](#one-app-at-a-time-with-forpart)
+- [Several MCP servers](#several-mcp-servers)
+- [Security](#security)
+- [Gotchas](#gotchas)
 
-## Contents
+## How a call becomes a widget
 
-- [Mount the renderer](#mount-the-renderer) | [Handlers](#handlers) | [Per-app options](#per-app-options) | [Route handler](#route-handler) | [Multiple servers](#multiple-servers) | [AI SDK integration](#ai-sdk-integration) | [OpenAI Apps SDK servers](#openai-apps-sdk-servers) | [Bridge protocol](#bridge-protocol) | [Sandboxing and security](#sandboxing-and-security)
+1. The tool definition carries `_meta.ui.resourceUri`, for example `ui://maps/result.html`.
+2. `@ai-sdk/mcp` puts that pointer on the call, and `@assistant-ui/ai-sdk` exposes it as `part.mcp.app`.
+3. The renderer asks a route of yours for the resource and mounts the HTML.
+4. The widget calls tools and reads resources through the same route.
 
-## Mount the renderer
+The model has no part in this, so it works with every provider. Tools of servers that the user connected in the browser never open a widget.
 
-`McpAppRenderer` is passed to `Tools` next to the toolkit. `McpAppsRemoteHost` is the default host strategy: it POSTs `{ method, params }` to a route you own, so credentials and transport stay on the server.
+## Set it up
 
-```tsx
+### One client for both routes
+
+Create the client yourself instead of using `AISDKToolkit`. A server may list its UI tools only to a client that declares MCP Apps support, and `AISDKToolkit` does not declare it.
+
+```bash
+npm install @ai-sdk/mcp
+```
+
+```ts title="app/api/mcp-client.ts"
 import {
-  AuiConfig,
-  AuiProvider,
-  McpAppRenderer,
-  McpAppsRemoteHost,
-  Tools,
-  useAui,
-} from "@assistant-ui/react";
-import type { ReactNode } from "react";
-import toolkit from "./toolkit";
+  createMCPClient,
+  mcpAppClientCapabilities,
+  type MCPClient,
+} from "@ai-sdk/mcp";
 
-function McpApps({ children }: { children: ReactNode }) {
-  const aui = useAui();
-  const config = AuiConfig({
-    tools: Tools({
-      toolkit,
-      mcpApp: McpAppRenderer({
-        host: McpAppsRemoteHost({ url: "/api/mcp-apps" }),
-        hostInfo: { name: "my-app", version: "1.0.0" },
-        hostContext: { theme: "light" },
-      }),
-    }),
+let clientPromise: Promise<MCPClient> | undefined;
+
+export const getMcpClient = () => {
+  clientPromise ??= createMCPClient({
+    transport: { type: "http", url: process.env.MCP_SERVER_URL! },
+    capabilities: mcpAppClientCapabilities,
+  }).catch((error: unknown) => {
+    clientPromise = undefined;
+    throw error;
   });
-  return (
-    <AuiProvider extends={aui} config={config}>
-      {children}
-    </AuiProvider>
-  );
+  return clientPromise;
+};
+```
+
+### The chat route
+
+Tools whose `_meta.ui.visibility` is `["app"]` are for the widget only. `splitMCPAppTools` keeps them away from the model.
+
+```ts title="app/api/chat/route.ts"
+import { splitMCPAppTools } from "@ai-sdk/mcp";
+import { openai } from "@ai-sdk/openai";
+import { frontendTools, type FrontendTools } from "@assistant-ui/ai-sdk";
+import {
+  convertToModelMessages,
+  createUIMessageStreamResponse,
+  isStepCount,
+  streamText,
+  toUIMessageStream,
+  type UIMessage,
+} from "ai";
+import { requireUser } from "@/lib/auth";
+import { getMcpClient } from "../mcp-client";
+
+export async function POST(req: Request) {
+  await requireUser(req);
+  const { messages, tools }: { messages: UIMessage[]; tools?: FrontendTools } =
+    await req.json();
+
+  const client = await getMcpClient();
+  const { modelVisible } = splitMCPAppTools(await client.listTools());
+  const aiSDKTools = {
+    ...frontendTools(tools ?? {}),
+    ...client.toolsFromDefinitions(modelVisible),
+  };
+
+  const result = streamText({
+    model: openai("gpt-6-luna"),
+    messages: await convertToModelMessages(messages, { tools: aiSDKTools }),
+    tools: aiSDKTools,
+    stopWhen: isStepCount(10),
+    experimental_toolApprovalSecret: process.env.TOOL_APPROVAL_SECRET,
+    abortSignal: req.signal,
+  });
+
+  return createUIMessageStreamResponse({
+    stream: toUIMessageStream({ stream: result.stream }),
+  });
 }
 ```
 
-Any tool-call part carrying `mcp.app` metadata renders the widget automatically; `getMcpAppFromToolPart(part)` reads that metadata and returns `undefined` when the part points at no assistant-ui MCP app resource. A different host strategy (a client-side MCP client, say) is any resource returning the `McpAppsHost` shape of `{ loadResource, callTool, readResource, listResources }`.
+### The host route
 
-Changing `headers` or a custom `fetch` applies to later host requests without reloading the widget. When the account or workspace identity changes, key the host so its resource reloads.
-
-```tsx
-import { withKey } from "@assistant-ui/tap";
-
-const mcpApp = McpAppRenderer({
-  host: withKey(
-    workspaceId,
-    McpAppsRemoteHost({
-      url: "/api/mcp-apps",
-      headers: () => getWorkspaceHeaders(workspaceId),
-    }),
-  ),
-});
-```
-
-## Handlers
-
-`openLink` defaults to `window.open(url, "_blank", "noopener,noreferrer")` and `sendMessage` defaults to appending a user message to the current thread, accepting the MCP Apps `{ role, content }` params plus the legacy string, `{ prompt }`, `{ text }`, and `{ message }` forms. Capabilities are advertised at mount, so provide any extra handler before the widget initializes.
-
-```tsx
-McpAppRenderer({
-  host: McpAppsRemoteHost({ url: "/api/mcp-apps" }),
-  handlers: {
-    requestDisplayMode: ({ mode }) => applyHostDisplayMode(mode),
-    updateModelContext: applyHostModelContext,
-    openLink: ({ url }) => window.open(url, "_blank", "noopener,noreferrer"),
-  },
-});
-```
-
-`requestDisplayMode` should apply the change and return the mode actually honored; echoing `{ mode }` without applying it tells the widget a change happened while the host stays inline. Caller handlers override the defaults and can add lifecycle hooks such as `onInitialized`, `onSizeChange`, `onLog`, `onError`, and `onRequestTeardown`. `callTool`, `readResource`, and `listResources` stay bound to the configured `host`.
-
-## Per-app options
-
-One renderer serves every MCP app in the thread, so `hostContext`, `handlers`, and the display options are thread-wide defaults. `forPart` runs per MCP-app tool call and every option it returns replaces the thread-wide one for that app alone. `handlers` is the exception and merges per key, so returning only `requestDisplayMode` keeps the thread-wide `onError` and `onInitialized`.
-
-```tsx
-import type { McpAppDisplayMode } from "@assistant-ui/react";
-
-const [modes, setModes] = useState<Record<string, McpAppDisplayMode>>({});
-
-McpAppRenderer({
-  host: McpAppsRemoteHost({ url: "/api/mcp-apps" }),
-  hostContext: { theme },
-  forPart: (part) => ({
-    hostContext: {
-      theme,
-      displayMode: modes[part.toolCallId] ?? "inline",
-      availableDisplayModes: ["inline", "fullscreen", "pip"],
-    },
-    handlers: {
-      requestDisplayMode: ({ mode }) => {
-        setModes((current) => ({ ...current, [part.toolCallId]: mode }));
-        return { mode };
-      },
-    },
-  }),
-});
-```
-
-`forPart` resolves before a part's first render. `hostContext` is delivered again whenever it changes, and a structurally unchanged one never reaches the widget. Handlers are called through live references, but which handler keys exist is captured when the frame mounts, so return the same keys for a part on every render. `hostInfo` and the `sandbox` settings other than `className` and `style` are read once at mount.
-
-## Route handler
-
-The renderer POSTs four method names: `mcp-apps/read-resource`, `tools/call`, `resources/read`, and `resources/list`. Reject anything else server side and apply your own auth and rate limiting there, because the renderer trusts whatever the route returns.
+The renderer sends `POST { method, params }` with exactly these four methods. This route and the chat route run MCP tools for whoever calls them, so authenticate both. `requireUser` stands for your own session check.
 
 ```ts title="app/api/mcp-apps/route.ts"
-import { createMCPClient } from "@ai-sdk/mcp";
+import { readMCPAppResource } from "@ai-sdk/mcp";
+import { requireUser } from "@/lib/auth";
+import { getMcpClient } from "../mcp-client";
+
+const isAppCallable = (meta: unknown) => {
+  const { ui } = (meta ?? {}) as { ui?: { visibility?: string[] } };
+  // MCP Apps defines a missing visibility as both model and app.
+  return !ui?.visibility || ui.visibility.includes("app");
+};
 
 export async function POST(req: Request) {
+  await requireUser(req);
   const { method, params } = await req.json();
-  const client = await getClient(params?.serverId);
+  const client = await getMcpClient();
 
   switch (method) {
-    case "mcp-apps/read-resource": {
-      const { contents } = await client.readResource({ uri: params.uri });
-      const content = contents.find((x: { uri: string }) => x.uri === params.uri);
-      return Response.json({
-        uri: params.uri,
-        mimeType: "text/html;profile=mcp-app",
-        html: content?.text ?? "",
-      });
-    }
+    case "mcp-apps/read-resource":
+      return Response.json(
+        await readMCPAppResource({ client, uri: params.uri }),
+      );
     case "tools/call": {
-      const tools = await client.tools();
-      const tool = tools[params.name];
-      if (!tool?.execute) {
-        return Response.json({ error: "Tool not callable" }, { status: 400 });
+      const { tools } = await client.listTools();
+      const tool = tools.find((candidate) => candidate.name === params.name);
+      if (!tool || !isAppCallable(tool._meta)) {
+        return Response.json({ error: "Tool not callable" }, { status: 403 });
       }
       return Response.json(
-        await tool.execute(params.arguments ?? {}, {
-          toolCallId: `mcp-apps-bridge-${crypto.randomUUID()}`,
-          messages: [],
+        await client.callTool({
+          name: params.name,
+          arguments: params.arguments ?? {},
         }),
       );
     }
@@ -147,7 +139,7 @@ export async function POST(req: Request) {
       return Response.json(await client.readResource({ uri: params.uri }));
     case "resources/list": {
       const { serverId: _, ...listParams } = params ?? {};
-      return Response.json(await client.listResources(listParams));
+      return Response.json(await client.listResources({ params: listParams }));
     }
     default:
       return Response.json({ error: "Unsupported method" }, { status: 400 });
@@ -155,52 +147,139 @@ export async function POST(req: Request) {
 }
 ```
 
-## Multiple servers
+`readMCPAppResource` returns the `{ uri, mimeType, html, meta }` the renderer expects. `meta` is the resource's `_meta.ui`, which holds the content security policy. If your server declares `_meta.ui` only in `resources/list`, look the resource up there and add it as `meta`. `listTools()` returns one page, so follow `nextCursor` on a server that paginates.
 
-When a tool part carries `mcp.app.serverId`, the renderer forwards it as `params.serverId` so the route can pick the client that owns the resource. Match the route's map keys to the identity your stack emits; `@ag-ui/mcp-apps-middleware` uses its configured `serverId` and falls back to `serverHash`. Omitting `serverId` keeps the single-server behavior.
+### Mount the renderer
 
-## AI SDK integration
+```tsx title="app/assistant.tsx"
+"use client";
 
-`@assistant-ui/ai-sdk` forwards `callProviderMetadata.mcp.app` from AI SDK tool UI parts into `ToolCallMessagePart.mcp.app`, so an MCP-Apps-capable server needs no extra wiring on the part shape. On the chat route, keep app-only tools out of the model's view with `splitMcpAppTools()` from `@ai-sdk/mcp`.
+import {
+  AssistantRuntimeProvider,
+  AuiConfig,
+  McpAppRenderer,
+  McpAppsRemoteHost,
+  Tools,
+} from "@assistant-ui/react";
+import { useChatRuntime } from "@assistant-ui/ai-sdk";
+import { Thread } from "@/components/assistant-ui/elements/thread.aui";
 
-```ts
-import { splitMcpAppTools } from "@ai-sdk/mcp";
+export function Assistant() {
+  const runtime = useChatRuntime();
+  const config = AuiConfig({
+    tools: Tools({
+      mcpApp: McpAppRenderer({
+        host: McpAppsRemoteHost({ url: "/api/mcp-apps" }),
+        hostInfo: { name: "my-app", version: "1.0.0" },
+        hostContext: { theme: "light" },
+      }),
+    }),
+  });
 
-const tools = await client.listTools();
-const { modelVisible } = splitMcpAppTools(tools);
-
-const result = streamText({
-  model: openai("gpt-5.6-luna"),
-  tools: modelVisible.tools,
-  messages: await convertToModelMessages(messages),
-});
+  return (
+    <AssistantRuntimeProvider runtime={runtime} config={config}>
+      <main className="h-dvh">
+        <Thread />
+      </main>
+    </AssistantRuntimeProvider>
+  );
+}
 ```
 
-The rich UI comes from the server's metadata rather than the model, so the path is the same whichever provider drives the conversation.
+Pass `toolkit` next to `mcpApp` when the app has one. A toolkit renderer for a tool's name wins over its widget.
 
-## OpenAI Apps SDK servers
+## Renderer options
 
-An OpenAI Apps SDK server points at the same `ui://` template through `_meta["openai/outputTemplate"]` on the tool definition and serves it as `text/html+skybridge`. `@ai-sdk/mcp` does not recognize that key, so `callProviderMetadata.mcp.app` stays empty and the renderer stays idle. assistant-ui also reads `result._meta.ui.resourceUri` off tool results, so the smallest bridge is to copy the template onto the result by tool name inside each tool's `execute` before handing the tools to `streamText`. Serve the resource with the `text/html;profile=mcp-app` mime type that `McpAppResource` expects; do not forward the raw skybridge value.
+| Option | Effect |
+| --- | --- |
+| `host` | Required. `McpAppsRemoteHost({ url, headers, fetch })`, where `headers` can be a function |
+| `hostInfo` | `{ name, version }` told to the widget |
+| `hostContext` | `{ theme, displayMode, availableDisplayModes, ... }`. Changes reach the open widget |
+| `handlers` | What the widget may ask the host to do, below |
+| `maxHeight` | Limit for the widget's own resizing, in pixels. Default 800 |
+| `fallback`, `loadingFallback`, `errorFallback` | Shown without an app, while loading, and on a load error. The last two default to `fallback` |
+| `output` | Sends the widget something other than the tool result |
+| `sandbox` | Iframe options such as extra `sandbox` flags, `className` and `style` |
+| `forPart` | Options for a single call, below |
 
-## Bridge protocol
+When the user switches account or workspace, give the host a key so that widgets reload: `withKey(workspaceId, McpAppsRemoteHost({ ... }))` with `withKey` from `@assistant-ui/tap`.
 
-Widget to host requests: `ui/initialize` (always supported, returns `{ protocolVersion, host, hostContext, capabilities }`), `tools/call`, `resources/read`, `resources/list`, `openLink` (rejects non-http URLs with `-32602`), `sendMessage`, `requestDisplayMode` (`inline`, `fullscreen`, `pip`), and `updateModelContext`. A method with no handler returns `-32601`, which is also how missing capabilities are reported during `ui/initialize`; bad params return `-32602`.
+## Handlers
 
-Host to widget notifications: `notifications/tools/call/input` on every change to the streaming `part.args`, `notifications/tools/call/result` when the result lands, and `notifications/host_context/changed` when `hostContext` changes. Widget to host notifications are `initialized`, `size_changed`, `log`, `error`, and `request_teardown`. If a widget never sends `notifications/initialized`, the host flushes queued notifications after a five second safety timeout.
+Two work without setup. `openLink` opens `http(s)` URLs in a new tab. `sendMessage` puts the text into the composer, after any draft, for the user to send. These need your code:
 
-## Sandboxing and security
+| Handler | Do |
+| --- | --- |
+| `requestDisplayMode({ mode })` | Change your layout to `inline`, `fullscreen` or `pip`, and return the mode you really applied |
+| `updateModelContext(params)` | Store what the widget tells the model, if you want that |
+| `allowedTools` | An array of tool names the widget may call. Others are rejected |
+| `onInitialized`, `onSizeChange`, `onLog`, `onError`, `onRequestTeardown` | Observe the widget |
 
-The iframe is built with `SafeContentFrame`, which serves each widget from a content-hashed cross-origin so the host page is not reachable through `same-origin` references. Default sandbox flags are `allow-same-origin allow-scripts`; tune them through the `sandbox` field.
+`callTool`, `readResource` and `listResources` always go to `host`. A widget learns which handlers exist when it mounts, so provide the same set on every render.
 
-```tsx
-McpAppRenderer({
-  host: McpAppsRemoteHost({ url: "/api/mcp-apps" }),
-  sandbox: {
-    sandbox: ["allow-forms", "allow-popups"],
-    enableBrowserCaching: true,
-    className: "my-mcp-app",
-  },
-});
+## One app at a time with forPart
+
+One renderer serves every widget in the thread. `forPart(part)` returns options for a single call. Each value replaces the shared one, except `handlers`, which merge by key.
+
+```tsx title="app/mcp-app-config.tsx"
+"use client";
+
+import {
+  McpAppRenderer,
+  McpAppsRemoteHost,
+  type McpAppDisplayMode,
+} from "@assistant-ui/react";
+import { useState } from "react";
+
+export function useMcpApp(theme: "light" | "dark") {
+  const [modes, setModes] = useState<Record<string, McpAppDisplayMode>>({});
+
+  const mcpApp = McpAppRenderer({
+    host: McpAppsRemoteHost({ url: "/api/mcp-apps" }),
+    forPart: (part) => ({
+      hostContext: {
+        theme,
+        displayMode: modes[part.toolCallId] ?? "inline",
+        availableDisplayModes: ["inline", "fullscreen"],
+      },
+      handlers: {
+        requestDisplayMode: ({ mode }) => {
+          const granted = mode === "fullscreen" ? "fullscreen" : "inline";
+          setModes((all) => ({ ...all, [part.toolCallId]: granted }));
+          return { mode: granted };
+        },
+      },
+    }),
+  });
+
+  return { mcpApp, modes };
+}
 ```
 
-Incoming messages are filtered by both source window and origin, and anything else is dropped silently. Your route is the auth boundary. Treat every URL reaching `openLink` as untrusted even though the bridge already rejects non-http schemes. Keep custom `host` and `handlers` references stable across renders, from module scope or `useMemo`; an unstable custom host keeps the widget in its loading fallback and refetches on every parent render.
+Your layout reads `modes` to place the widget. If moving it reparents the iframe, the widget reloads, so change its size and position with CSS.
+
+## Several MCP servers
+
+When `part.mcp.app.serverId` is set, every request to the host route carries `params.serverId`, and the route picks the client from it. AG-UI backends set it. Tools from `@ai-sdk/mcp` do not, so with several servers in an AI SDK route, choose the client by the resource address and the tool name. Never treat `serverId` as a URL: look it up in a fixed map.
+
+With AG-UI, the backend attaches a widget through an `ACTIVITY_SNAPSHOT` event of type `mcp-apps`. The event shapes are in the [MCP Apps docs](https://www.assistant-ui.com/docs/tools/mcp-apps).
+
+## Security
+
+- The iframe runs on a separate origin with `allow-same-origin allow-scripts`, so it cannot reach your page. Add `allow-popups` only if the widget opens windows itself.
+- The widget document gets a content security policy from `meta.csp`. Origins that are not listed in `connectDomains`, `resourceDomains`, `frameDomains` or `baseUriDomains` are blocked, and form submission always is.
+- A widget can call any tool your host route allows. Limit it with `allowedTools` in the renderer and an allow list in the route.
+- The frame loads from `scf.auiusercontent.com` by default. Allow it in your page's own `frame-src`, including subdomains.
+
+## Gotchas
+
+| Symptom | Cause and fix |
+| --- | --- |
+| The normal tool card shows | `part.mcp.app` is missing: the tool has no `_meta.ui.resourceUri`, the address is not `ui://`, or the server hides UI tools from clients without `mcpAppClientCapabilities` |
+| Nothing opens for an OpenAI Apps SDK server | Its pointer is `_meta["openai/outputTemplate"]`, which is not read. Copy it onto each result as in the [docs](https://www.assistant-ui.com/docs/tools/mcp-apps), and return its HTML with the MIME type `text/html;profile=mcp-app` yourself, because `readMCPAppResource` rejects other types |
+| Your own component shows | A toolkit renderer has the same tool name |
+| `expected a resource with non-empty string "uri" and "html" fields` | The host route returned empty HTML or another shape |
+| `expected valid JSON` | The host route answered with a login page |
+| Images or requests in the widget are blocked | The resource's `_meta.ui.csp` does not list the origin, or the route dropped `meta` |
+| The widget stays on `loadingFallback` | A custom host object is new on every render. Keep its identity stable |
+| `requestDisplayMode is not supported by this host` | No handler was given when the widget mounted |

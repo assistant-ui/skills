@@ -1,79 +1,182 @@
-# Generative UI Actions
+# Actions
 
-Pass an action registry to `JSONGenerativeUI` to let rendered nodes call back into your app. The model puts an `_action` object on a node, and its `type` is matched against your handlers.
+A rendered button or control calls your code through an action. The model picks the action type and its payload; you register the handler. The two model-driven modes wire this differently.
 
-```tsx
+| | Spec mode | `present` and `prompt_user` |
+| --- | --- | --- |
+| Declare | `actions` in `toSpecCatalog(library, { actions })` | `createActionRegistry({ type: handler })`, passed as `actions` to `JSONGenerativeUI` |
+| Implement | `handlers` in `createSpecToolkit(catalog, { components, handlers })` | The same registry |
+| Model writes | `"on": { "press": { "action": "approve_order", "params": { ... } } }` | `"_action": { "type": "approve_order", ... }` on the node |
+| Handler gets | `(params, { state, elementId, trigger, kind })` | `({ payload })`, with the user's value under `payload.$input` |
+| Model learns the action types | From the catalog | **Only from your instructions** |
+| Payload check | Params are validated against the declared schema | None. Validate in the handler |
+| Handler's return value | Ignored | The tool result, for `prompt_user` only |
+
+## Contents
+
+- [Events and values](#events-and-values)
+- [Spec mode](#spec-mode)
+- [Present mode](#present-mode)
+- [Wait for the user with prompt_user](#wait-for-the-user-with-prompt_user)
+- [Send field values without a form](#send-field-values-without-a-form)
+- [Safety](#safety)
+
+## Events and values
+
+| Component | Spec event | Value (`$event` in spec mode, `$input` in `present`) |
+| --- | --- | --- |
+| `Button`, `ListViewItem` | `press` | None |
+| `Select`, `RadioGroup` | `change` | The option's `value` |
+| `CheckboxGroup` | `change` | Array of the checked values |
+| `Checkbox` | `change` | Boolean |
+| `Slider` | `change` | Number, once the adjustment ends |
+| `DatePicker` | `change` | String, once per committed value: a pick, or a typed value on blur or Enter |
+| `Input` | `submit` | String, on Enter outside a form (Ctrl or Cmd+Enter when `multiline`) |
+| `Form` | `submit` | Object of every named control's value |
+| `Card` | `confirm`, `cancel` | With `asForm`, `confirm` carries the object of named values. Otherwise none. `cancel` never carries values |
+
+Inside a `Form` or an `asForm` `Card`, put the action on the form or card and a `submit: true` button inside it. A submit button never fires an action of its own.
+
+## Spec mode
+
+Declare each action with a JSON Schema (or zod schema) for its params, so the model sees it and bad params are rejected before your handler runs:
+
+```tsx title="app/orders-ui.tsx"
+"use client";
+
+import { createWidgetToolkit } from "generative-frame/assistant-ui";
+import { createSpecToolkit } from "generative-frame/spec/assistant-ui";
+import { toSpecCatalog } from "@assistant-ui/generative-ui/spec";
+import { styledGenerativeUILibrary } from "@/components/assistant-ui/elements/generative-ui";
+import { confirmInDialog } from "@/lib/confirm";
+import { loadOrders, refundOrder } from "@/lib/orders";
+
+const { catalog, components } = toSpecCatalog(styledGenerativeUILibrary, {
+  actions: {
+    load_orders: {
+      description: "Loads orders for `range` into `/orders`.",
+      params: { type: "object", properties: { range: { type: "string" } } },
+    },
+    refund_order: {
+      description: "Refunds the order in `orderId`.",
+      params: {
+        type: "object",
+        properties: { orderId: { type: "string" } },
+        required: ["orderId"],
+      },
+      confirm: true,
+    },
+  },
+});
+
+export const ordersUI = createWidgetToolkit({
+  spec: createSpecToolkit(catalog, {
+    components,
+    handlers: {
+      load_orders: async (params, { state }) => {
+        state.set("/orders", await loadOrders(String(params["range"] ?? "7d")));
+      },
+      refund_order: (params) => refundOrder(String(params["orderId"])),
+    },
+    confirmAction: ({ action, params }) => confirmInDialog(action, params),
+  }),
+});
+```
+
+- `state.set(path, value)` writes the spec's state at a JSON Pointer, and every element bound to that path updates. This is how a handler shows a result, since its return value is ignored.
+- `confirm: true` makes the action wait for `confirmAction`, which shows your own dialog and returns `true` or `false`. Without `confirmAction` the action fails. The model cannot set or remove the gate.
+- An `on` list runs in order and stops at the first action that fails.
+- Four actions are built in and cannot be redeclared: `setState`, `sendMessage` (puts text in the composer for the user to send), `updateModelContext` (adds what the user chose to the system prompt of later requests), and `copyText` (web and Vue). An entry of the same name in `handlers` replaces the default.
+
+The user's edits in a rendered spec are saved on its tool call and restored after a reload when the runtime stores tool interactions with the thread. The model does not see them unless the spec uses `sendMessage` or `updateModelContext`.
+
+## Present mode
+
+```tsx title="app/toolkit.tsx"
+"use generative";
+
+import { defineToolkit } from "@assistant-ui/react";
 import {
   JSONGenerativeUI,
   createActionRegistry,
   defaultGenerativeUILibrary,
 } from "@assistant-ui/generative-ui/react";
 
-const actions = createActionRegistry({
-  purchase: async ({ payload }) => {
-    await checkout(payload);
-  },
-});
-
 const generative = new JSONGenerativeUI({
   library: defaultGenerativeUILibrary,
-  actions,
+  actions: createActionRegistry({
+    add_to_cart: async ({ payload }) => {
+      await fetch("/api/cart", {
+        method: "POST",
+        body: JSON.stringify({ sku: payload["sku"], size: payload["$input"] }),
+      });
+    },
+  }),
+});
+
+export default defineToolkit({
+  present: generative.present({ display: "standalone" }),
 });
 ```
 
-```json
-{
-  "_type": "Button",
-  "label": "Buy",
-  "_action": { "type": "purchase", "sku": "pro-plan" }
+The tool schema does not list registered action types, `_action`, or `$field`, so describe them to the model:
+
+```tsx title="app/PresentInstructions.tsx"
+"use client";
+
+import { useAssistantInstructions } from "@assistant-ui/react";
+
+export function PresentInstructions() {
+  useAssistantInstructions(`In the present tool, a Button or control may carry
+"_action": { "type": "add_to_cart", "sku": "<sku from search_products>" }.
+Use no other action type.`);
+  return null;
 }
 ```
 
-Without a registry, the tree still renders and model-emitted actions degrade to a no-op: `JSONGenerativeUI` falls back to an internal empty registry when `actions` is omitted.
+Without a registry the tree still renders and every action is a no-op. An unregistered type does nothing and logs a warning in development. The keys in `payload` are the model's, and `$input` never overwrites them.
 
-## Contents
+Set `undoable: true` on a `Button` for sends and deletes: it waits five seconds with an Undo control before firing. It has no effect on a `submit` button, or on Slack and Teams.
 
-- [createActionRegistry](#createactionregistry)
-- [What lands in $input](#what-lands-in-input)
-- [Card and Form dispatch](#card-and-form-dispatch)
-- [Unregistered and malformed actions](#unregistered-and-malformed-actions)
-- [Human-in-the-loop return values](#human-in-the-loop-return-values)
+## Wait for the user with prompt_user
 
-## createActionRegistry
-
-`createActionRegistry(handlers)` builds an `ActionRegistry`, the single dispatch target for every interactive component: `{ dispatch(action): unknown, has(type): boolean }`. Each handler is an `ActionHandler`:
+`generative.promptUser()` defines a human tool. The run pauses until a handler returns something other than `undefined`; that value becomes the tool result, and `sendAutomaticallyWhen` resumes the run. A handler that returns nothing leaves the call waiting, so return a value from each action the model may use here:
 
 ```ts
-type ActionDispatchContext = {
-  readonly payload: Action; // the _action, with $input merged in for an interactive control
-};
+import { createActionRegistry } from "@assistant-ui/generative-ui/react";
 
-type ActionHandler = (ctx: ActionDispatchContext) => unknown | Promise<unknown>;
+const actions = createActionRegistry({
+  submit_answers: ({ payload }) => payload["$input"] ?? {},
+  skip_question: () => ({ skipped: true }),
+});
 ```
 
-`payload` is the `_action` object the model emitted, plus a `$input` key merged in when the firing component collected runtime input (see below). A model-supplied `value` field is never clobbered by this merge. Whatever the handler returns comes back to the caller of `dispatch` as `unknown`; fire-and-forget actions can ignore it, a `promptUser()` resume handler uses it to continue the run.
+After the answer, the controls lock and show the submitted values. Values from a `Form` or an `asForm` `Card` are restored after a reload; a value from a single control is not. `present` never produces a tool result from an action.
 
-## What lands in $input
+## Send field values without a form
 
-| Component | `$input` shape |
-|---|---|
-| `Select`, `Input`, `DatePicker`, `Checkbox`, `RadioGroup` (standalone) | The control's own value: a string, a boolean, or the selected option's value |
-| `CheckboxGroup` (standalone) | An array of the checked options' values |
-| `Slider` (standalone) | The committed number |
-| `ListViewItem` | No `$input`; it dispatches its `_action` as-is when clicked or activated with Enter/Space |
-| `Form` | An object keyed by each named child control's `name` |
-| `Card` with `asForm` set | Same as `Form`, dispatched through `confirm._action` when present, otherwise the Card's `_action` |
+In `present`, any value inside `_action` can be a reference to a named control, read when the action fires:
 
-## Card and Form dispatch
+```json
+{
+  "_type": "Col",
+  "children": [
+    { "_type": "Input", "name": "note", "defaultValue": "Leave at the door" },
+    {
+      "_type": "Button",
+      "label": "Save",
+      "_action": { "type": "save_note", "note": { "$field": "note", "fallback": "" } }
+    }
+  ]
+}
+```
 
-An `asForm` `Card` submits through `confirm._action`, or through its own card-level `_action` when the confirm button has none, with the collected `$input` object. Without `asForm`, the footer buttons dispatch independently and a card-level `_action` is unused: `confirm._action` fires on click. `cancel._action` always fires with no `$input`, even on an `asForm` card. A plain `Form` behaves the same way as an `asForm` card's submit path: submitting it collects every named descendant control's current value into one object and dispatches the form's own `_action` with that object as `$input`.
+The reference reads the nearest enclosing `Form` or `asForm` `Card`, or else the whole tree. Without a value it becomes `fallback`, or is dropped. In spec mode, bind the control and read the state instead: `"defaultValue": { "$bindState": "/note" }` on the `Input`, and `{ "$state": "/note" }` in the button's `params`.
 
-A `Button` with `submit: true` renders as a submit button and defers entirely to its ancestor `Form` or `asForm` `Card`; it never dispatches its own `_action` on click. Put `_action` on the form or card, not on the submit button, when you want one dispatch per submission.
+A custom component that dispatches its own action resolves references with `resolveFieldReferences(action, fields)` from `@assistant-ui/generative-ui`; otherwise each one becomes its fallback.
 
-## Unregistered and malformed actions
+## Safety
 
-Dispatch never throws. A malformed `_action` (a missing or non-string `type`) and an action whose `type` has no registered handler both resolve to `undefined`, logging a warning in development (with the list of registered types, for a missing handler) so the gap is visible without breaking the render. `emptyActionRegistry` is the no-op registry `JSONGenerativeUI` falls back to when you omit `actions`; every dispatch through it warns and resolves to `undefined` the same way.
-
-## Human-in-the-loop return values
-
-`generative.present(options?)` is a frontend tool: it resolves as soon as the tree renders, so its own execute path never observes an action's return value. `generative.promptUser()` is the human-in-the-loop counterpart built from the same library and dispatch: the model pauses until the rendered UI's interaction supplies a result, and an `ActionHandler`'s return value is what resumes that run. Register the vocabulary once and expose whichever of `present` or `promptUser` (or both, under different tool names) fits the flow.
+- The model writes the payload. Authorize on the server with the signed-in user, never with an id or price from the payload alone.
+- A click shows that the user pressed a button the model labeled. For anything hard to reverse, confirm in your own UI: `confirm: true` in spec mode, or a dialog inside the handler in `present`.
+- Handlers in a `"use generative"` file are bundled for the server as well. Call an API route from them instead of importing browser-only code.

@@ -1,216 +1,147 @@
-# Model Context
+# Model context
 
-Provide instructions, tools, and lazy app state to the assistant. Multiple providers compose: system strings concatenate, tool sets merge.
+Model context is the merged set of system text, tools, and call settings that mounted components contribute. The hooks and toolkits register here for you. Use it directly to register tools and text together, to order or cap the text, or to build context outside React.
 
 ## Contents
 
-- [useAssistantContext](#useassistantcontext) (lazy send-time string state)
-- [useAssistantInstructions](#useassistantinstructions) (static instructions)
-- [Imperative register](#imperative-register) (aui.modelContext.register)
-- [Provider shape](#provider-shape) (getModelContext return)
-- [ModelContextRegistry](#modelcontextregistry) (standalone addTool / addInstruction / addProvider)
-- [Handles](#handles) (update() and remove())
-- [Composition](#composition) (how providers merge)
+- [Register a provider](#register-a-provider)
+- [How providers merge](#how-providers-merge)
+- [Order and size](#order-and-size)
+- [Model name and call settings](#model-name-and-call-settings)
+- [ModelContextRegistry](#modelcontextregistry)
 
-## useAssistantContext
+## Register a provider
 
-`getContext` is a callback evaluated fresh each time the model context is read, at send-time, so frequently changing app state never triggers a re-registration.
+```tsx title="components/catalog-copilot.tsx"
+"use client";
 
-```tsx
-import { useAssistantContext } from "@assistant-ui/react";
-
-function PageContext() {
-  useAssistantContext({
-    getContext: () => `Current page: ${window.location.href}`,
-  });
-  return null;
-}
-```
-
-Config shape (`AssistantContextConfig`):
-
-```ts
-interface AssistantContextConfig {
-  getContext: () => string;
-  disabled?: boolean; // gate registration dynamically
-}
-```
-
-## useAssistantInstructions
-
-Takes a static string, or the same `{ instruction, disabled }` shape. Re-registers when the value changes; see [instructions.md](./instructions.md) for the full reference.
-
-```tsx
-import { useAssistantInstructions } from "@assistant-ui/react";
-
-function Setup() {
-  useAssistantInstructions("You are a helpful assistant...");
-  return null;
-}
-```
-
-## Imperative register
-
-`useAui().modelContext.register(provider)` returns an unsubscribe function. Register inside `useEffect` and return the result so the provider is cleaned up on unmount.
-
-```tsx
-import { useAui, tool } from "@assistant-ui/react";
 import { useEffect } from "react";
+import { tool, useAui } from "@assistant-ui/react";
 import { z } from "zod";
 
-// Defined outside the component; this tool has no dependency on component state.
-const myTool = tool({
+const searchCatalog = tool({
+  description: "Searches the product catalog.",
   parameters: z.object({ query: z.string() }),
   execute: async ({ query }) => {
-    const result = await searchDatabase(query);
-    return { result };
+    const response = await fetch(`/api/catalog?q=${encodeURIComponent(query)}`);
+    return response.json();
   },
 });
 
-function MyComponent() {
+export function CatalogCopilot({ category }: { category: string }) {
   const aui = useAui();
-  useEffect(() => {
-    return aui.modelContext.register({
-      getModelContext: () => ({
-        system: "You are a helpful search assistant...",
-        tools: { myTool },
+
+  useEffect(
+    () =>
+      aui.modelContext.register({
+        getModelContext: () => ({
+          system: `The user is browsing ${category}. Use search_catalog for products.`,
+          tools: { search_catalog: searchCatalog },
+        }),
       }),
-    });
-  }, [aui]);
+    [aui, category],
+  );
 
-  return <div></div>;
-}
-```
-
-Because `getModelContext` runs at send-time, its closure can read changing props or state directly. Change the effect's dependency array only when the registered provider's *identity* needs to be swapped, not on every value change:
-
-```tsx
-function SmartHistory({ userProfile }) {
-  const aui = useAui();
-  useEffect(() => {
-    return aui.modelContext.register({
-      getModelContext: () => ({
-        system: `User spending patterns:
-- Average transaction: ${userProfile.avgTransaction}
-- Common merchants: ${userProfile.frequentMerchants.join(", ")}`,
-      }),
-    });
-  }, [aui, userProfile]);
   return null;
 }
 ```
 
-## Provider shape
+`register` returns the unsubscribe function, so return it from the effect. Define tools outside the component: a new tool object under the same name counts as a different tool.
 
-A provider is `{ getModelContext, subscribe? }`. `getModelContext` returns a `ModelContext` (`system`, `tools`, `config`, ...). `subscribe` lets the runtime react to external changes without re-registering.
+A tool registered this way runs in the browser and uploads its schema, so the route needs `frontendTools`. It has no renderer, and its calls show as `ToolFallback`. When the tool needs its own UI or runs on the server, use a toolkit instead: [tools](../../tools/SKILL.md).
+
+A provider may also have `subscribe(callback)`. Call the callback when the tools change without re-registering, so that `useAuiState((s) => s.modelContext.toolNames)` stays current.
+
+## How providers merge
+
+- System texts are joined with a blank line, highest `priority` first, then in registration order.
+- Tools merge by name. Two different tools with one name and the same priority throw "You tried to define a tool with the name X, but it already exists." With different priorities, the higher one wins field by field.
+- `callSettings` and `config` merge field by field, and the higher priority wins.
+- A tool from an iframe never replaces one of yours: [assistant-frame.md](./assistant-frame.md).
+
+## Order and size
+
+`priority` defaults to 0 and applies to the whole provider:
 
 ```ts
-interface ModelContextProvider {
-  getModelContext: () => ModelContext;
-  subscribe?: (callback: () => void) => Unsubscribe;
+aui.modelContext.register({
+  getModelContext: () => ({ system: longReferenceText, priority: -1 }),
+});
+```
+
+Cap the merged text when the transport or model has a hard limit:
+
+```tsx
+import { AuiConfig, ModelContextClient, Tools } from "@assistant-ui/react";
+import toolkit from "./toolkit";
+
+const config = AuiConfig({
+  modelContext: ModelContextClient({ maxSystemLength: 40_000 }),
+  tools: Tools({ toolkit }),
+});
+```
+
+The limit is in characters. Parts are kept whole from the highest priority down, the first that does not fit is cut, and the rest are dropped. To combine parts your own way, pass `mergeSystem: (parts) => string` instead, which receives `{ system, priority }` objects. Passing both options throws.
+
+## Model name and call settings
+
+A provider can also send a model choice or sampling settings, which arrive in the request body as `config` and `callSettings`:
+
+```tsx title="components/model-choice.tsx"
+"use client";
+
+import { useEffect } from "react";
+import { useAui } from "@assistant-ui/react";
+
+export function ModelChoice({ modelName }: { modelName: string }) {
+  const aui = useAui();
+  useEffect(
+    () =>
+      aui.modelContext.register({
+        getModelContext: () => ({ config: { modelName } }),
+      }),
+    [aui, modelName],
+  );
+  return null;
 }
 ```
 
-Minimal provider that injects model config:
-
-```tsx
-useEffect(() => {
-  const modelConfig = { config: { modelName } };
-  return aui.modelContext.register({
-    getModelContext: () => modelConfig,
-  });
-}, [aui, modelName]);
-```
+The route reads `config.modelName` and must check it against its own list before using it. Never put an API key in `config`.
 
 ## ModelContextRegistry
 
-A standalone registry, not tied to React, that manages tools, instructions, and nested providers. Useful outside a component tree, such as building context inside an iframe to expose to a parent window's assistant with [`AssistantFrameProvider`](./assistant-frame.md).
+A registry collects tools and instructions without React. Its main use is inside an iframe, published with `AssistantFrameProvider`. It is itself a provider, so `aui.modelContext.register(registry)` works too.
 
-```ts
+```ts title="lib/registry.ts"
 import { ModelContextRegistry } from "@assistant-ui/react";
-
-const registry = new ModelContextRegistry();
-```
-
-### addTool
-
-```ts
 import { z } from "zod";
 
-const handle = registry.addTool({
-  toolName: "searchProducts",
-  description: "Search for products in the catalog",
+export const registry = new ModelContextRegistry();
+
+const convertCurrency = {
+  toolName: "convert_currency",
+  description: "Converts an amount between currencies.",
   parameters: z.object({
-    query: z.string(),
-    category: z.string().optional(),
+    amount: z.number(),
+    from: z.string(),
+    to: z.string(),
   }),
-  execute: async ({ query, category }) => {
-    const results = await searchAPI(query, category);
-    return { products: results };
+  execute: async (args: { amount: number; from: string; to: string }) => {
+    const response = await fetch("/api/convert", {
+      method: "POST",
+      body: JSON.stringify(args),
+    });
+    return response.json();
   },
-});
+};
+
+const tool = registry.addTool(convertCurrency);
+const note = registry.addInstruction("Show amounts with two decimals.");
+
+export function goOffline() {
+  tool.update({ ...convertCurrency, disabled: true });
+  note.update("Currency conversion is offline.");
+}
 ```
 
-### addInstruction
-
-```ts
-const instruction = registry.addInstruction("You are a helpful assistant.");
-```
-
-### addProvider
-
-Compose another provider, or another registry, into this one.
-
-```ts
-const providerHandle = registry.addProvider({
-  getModelContext: () => ({ system: "Be concise." }),
-});
-```
-
-## Handles
-
-`addTool`, `addInstruction`, and `addProvider` each return a handle with `update(...)` and `remove()`.
-
-```ts
-const toolHandle = registry.addTool({
-  toolName: "convertCurrency",
-  description: "Convert between currencies",
-  parameters: z.object({ amount: z.number(), from: z.string(), to: z.string() }),
-  execute: async ({ amount, from, to }) => {
-    const rate = await fetchExchangeRate(from, to);
-    return { result: amount * rate, currency: to };
-  },
-});
-
-toolHandle.update({
-  toolName: "convertCurrency",
-  description: "Convert between currencies with live rates",
-  parameters: z.object({ amount: z.number(), from: z.string(), to: z.string() }),
-  execute: async ({ amount, from, to }) => {
-    const rate = await fetchExchangeRate(from, to);
-    return { result: amount * rate, currency: to };
-  },
-});
-
-toolHandle.remove();
-```
-
-Instruction handles work the same way:
-
-```ts
-const instruction = registry.addInstruction("You are a helpful assistant.");
-instruction.update("You have access to a product catalog search tool.");
-instruction.remove();
-```
-
-The React hooks (`useAssistantContext`, `useAssistantInstructions`) and `register()` clean up automatically. Call `handle.remove()` only when managing a `ModelContextRegistry` directly.
-
-## Composition
-
-Registered providers compose rather than override:
-
-- System instructions concatenate.
-- Tool sets merge.
-- Nested visible components (`makeAssistantVisible`) contribute their HTML only at the outermost level.
-
-Keep each provider focused on one component's purpose, and register inside `useEffect` so removal happens on unmount.
+Handles from `addTool` and `addInstruction` have `update` and `remove`. `addProvider` nests another provider and returns only `remove`. Changes notify the runtime or the parent window at once.

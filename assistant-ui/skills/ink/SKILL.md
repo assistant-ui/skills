@@ -1,181 +1,252 @@
 ---
 name: ink
-description: "Builds terminal chat UIs with @assistant-ui/react-ink and ANSI markdown with @assistant-ui/react-ink-markdown. Use when scaffolding `create --ink`, mounting `AssistantRuntimeProvider` around `useChatRuntime`, composing `ThreadPrimitive`, `ComposerPrimitive`, `MessagePrimitive`, `LoadingPrimitive`, `TextInput`, thread history, attachments, notifications, and terminal keyboard navigation, or when a chat needs grapheme safe editing, multiline display columns, an absolute backend URL, local file storage, or a custom `RemoteThreadListAdapter`. Route terminal markdown, tool output, message rendering, and Ink focus problems here. For browser application setup, web elements, and the standard web runtime, use [setup](../setup/SKILL.md)."
+description: "Builds terminal chat apps and coding agents with @assistant-ui/react-ink and @assistant-ui/react-ink-markdown. Use when creating a CLI chat (create --ink), rendering messages, tool calls, approvals, diffs or markdown in Ink, handling composer keys, Tab focus and slash commands, running an AI SDK agent inside the terminal process, or keeping threads on disk with createFileStorageAdapter. Also for porting a web chat to the terminal. For browsers use setup and elements; for phones use react-native."
 license: MIT
 ---
 
-# assistant-ui Ink
+# Ink
 
-**Always consult [assistant-ui.com/llms.txt](https://www.assistant-ui.com/llms.txt) for the latest API.**
+`@assistant-ui/react-ink` renders the assistant-ui runtime in a terminal through [Ink](https://github.com/vadimdemedes/ink). Runtimes, tools and state hooks are the ones from the web package. The interface is not: there is no DOM, no CSS and no ready-made `Thread` to install, so you compose Ink's `Box` and `Text` with the terminal primitives.
 
-`@assistant-ui/react-ink` connects the assistant-ui runtime to Ink's terminal renderer. It shares runtime, tools, state, and AI SDK transport with web apps, but it has no DOM, CSS, or copied elements. Compose your screen from Ink's `Box` and `Text` plus the runtime aware primitives. `@assistant-ui/react-ink-markdown` renders assistant text as ANSI styled terminal markdown.
+Written for the 0.16 release line. If the project has other versions installed, trust the types in its node_modules, then the docs: add .mdx to any docs URL for Markdown, or start at [llms.txt](https://www.assistant-ui.com/llms.txt).
 
-## References
+## Choose where the model runs
 
-- [./references/primitives.md](./references/primitives.md) -- every terminal primitive namespace, its parts, scoped contexts, and the controlled `TextInput`
-- [./references/hooks.md](./references/hooks.md) -- runtime, state, tool, notification, voice, and checklist hooks
-- [./references/adapters.md](./references/adapters.md) -- file storage, attachment, and title adapters
-- [./references/custom-backend.md](./references/custom-backend.md) -- local inference, local disk persistence, and backend thread ownership
-- [./references/migration.md](./references/migration.md) -- what transfers from a web app and what must be rebuilt for Ink
+| Situation | Runtime |
+| --- | --- |
+| The CLI calls the model itself, with the user's own key | `useChatRuntime` with `DirectChatTransport` and an AI SDK agent. No server. Shown below. |
+| An AI SDK route already exists | `useChatRuntime` with `AssistantChatTransport` and an absolute URL |
+| Another HTTP backend | `useDataStreamRuntime`, or `useLocalRuntime` with a `ChatModelAdapter` |
 
-## Start a terminal app
+The last two are in [custom-backend](./references/custom-backend.md). Never ship your own API key inside a CLI. If the user has no key, use a server.
 
-Scaffold the terminal example when starting fresh:
+## Set up
 
-```sh
-npx assistant-ui@latest create --ink my-app
-cd my-app
+```bash
+npx assistant-ui@latest create --ink my-agent --force
 ```
 
-`--ink` resolves to the `with-react-ink` CLI example. The example inventory also contains `with-react-ink-web`, but it is not the `--ink` scaffold target.
+Without `--force`, `create` stops with exit code 2 when a coding agent runs it; [setup](../setup/SKILL.md) explains when to pass it.
 
-For an existing Node project, install the runtime, terminal renderer, and AI SDK transport together:
+The generated app answers from a script in `src/scripted-adapter.ts`, not from a model. Replace that adapter with one of the runtimes above. For an existing project:
 
-```sh
-npm install @assistant-ui/react-ink @assistant-ui/react-ink-markdown ink react @assistant-ui/ai-sdk
+```bash
+npm install @assistant-ui/react-ink @assistant-ui/react-ink-markdown ink react
+npm install @assistant-ui/ai-sdk ai @ai-sdk/openai zod
+npm install --save-dev tsx typescript @types/react
 ```
 
-The API route must run in a separate backend project. Unlike a browser app, a terminal process cannot use a relative `/api/chat` URL. Give `AssistantChatTransport` a complete URL that the process can reach.
+Use the current Ink, which needs Node 22. On Ink 6, Delete removes the character before the cursor, because Ink 6 reports both keys as one. The packages are ESM only: set `"type": "module"` and `"jsx": "react-jsx"`, and run the app with `npx tsx src/index.tsx`.
 
-```tsx
+## A coding agent in one process
+
+```ts title="src/agent.ts"
+import { readFile, writeFile } from "node:fs/promises";
+import path from "node:path";
+import { openai } from "@ai-sdk/openai";
+import { isStepCount, tool, ToolLoopAgent } from "ai";
+import { z } from "zod";
+
+// The instructions alone do not keep the model inside the project.
+function inProject(file: string) {
+  const root = process.cwd();
+  const target = path.resolve(root, file);
+  if (target !== root && !target.startsWith(root + path.sep))
+    throw new Error(`${file} is outside the current directory`);
+  return target;
+}
+
+export const agent = new ToolLoopAgent({
+  model: openai("gpt-6-luna"),
+  instructions: "You are a coding assistant. Work in the current directory.",
+  tools: {
+    read_file: tool({
+      description: "Read a text file.",
+      inputSchema: z.object({ file: z.string() }),
+      execute: async ({ file }) => readFile(inProject(file), "utf8"),
+    }),
+    write_file: tool({
+      description: "Replace the content of a text file.",
+      inputSchema: z.object({ file: z.string(), content: z.string() }),
+      execute: async ({ file, content }) => {
+        await writeFile(inProject(file), content);
+        return `Wrote ${file}`;
+      },
+    }),
+  },
+  toolApproval: { write_file: "user-approval" },
+  stopWhen: isStepCount(20),
+});
+```
+
+```tsx title="src/app.tsx"
 import { AssistantRuntimeProvider } from "@assistant-ui/react-ink";
-import { AssistantChatTransport, useChatRuntime } from "@assistant-ui/ai-sdk";
+import { useChatRuntime } from "@assistant-ui/ai-sdk";
+import {
+  DirectChatTransport,
+  lastAssistantMessageIsCompleteWithApprovalResponses,
+} from "ai";
 import { Box } from "ink";
-import { TerminalThread } from "./components/terminal-thread.js";
+import { agent } from "./agent.js";
+import { Thread } from "./thread.js";
 
-const CHAT_API_URL = "http://localhost:3000/api/chat";
+const transport = new DirectChatTransport({ agent });
 
 export function App() {
   const runtime = useChatRuntime({
-    transport: new AssistantChatTransport({ api: CHAT_API_URL }),
+    transport,
+    sendAutomaticallyWhen: lastAssistantMessageIsCompleteWithApprovalResponses,
   });
 
   return (
     <AssistantRuntimeProvider runtime={runtime}>
-      <Box flexDirection="column">
-        <TerminalThread />
+      <Box flexDirection="column" padding={1}>
+        <Thread />
       </Box>
     </AssistantRuntimeProvider>
   );
 }
 ```
 
-`useChatRuntime` and `AssistantChatTransport` come from `@assistant-ui/ai-sdk`. Its backend uses the AI SDK v7 UI message stream. See the runtime's [AI SDK v7 guide](https://www.assistant-ui.com/docs/runtimes/ai-sdk/v7) for the route shape.
-
-## Compose a terminal thread
-
-`ThreadPrimitive.Messages` creates the current message scope before each child runs. Read `s.message` inside the message component, then use Ink primitives rather than web elements. Use `AuiIf` for runtime state gates and `LoadingPrimitive` for the active run.
-
-```tsx
-import { Box, Text } from "ink";
+```tsx title="src/thread.tsx"
+import { useEffect, useRef, useState } from "react";
 import {
   AuiIf,
   ComposerPrimitive,
+  ErrorPrimitive,
   LoadingPrimitive,
+  MessagePrimitive,
   ThreadPrimitive,
+  ToolCallPrimitive,
   useAuiState,
 } from "@assistant-ui/react-ink";
-import { MarkdownText } from "@assistant-ui/react-ink-markdown";
+import { MarkdownTextPrimitive } from "@assistant-ui/react-ink-markdown";
+import { Box, Text, useFocusManager } from "ink";
 
 function Message() {
-  const message = useAuiState((s) => s.message);
-  const text = message.content
-    .filter((part) => part.type === "text")
-    .map((part) => ("text" in part ? part.text : ""))
-    .join("");
-
-  if (message.role === "user") {
-    return <Text color="green">You: {text}</Text>;
-  }
+  const role = useAuiState((s) => s.message.role);
 
   return (
-    <Box flexDirection="column" marginBottom={1}>
-      <Text color="blue">Assistant:</Text>
-      <MarkdownText text={text} />
+    <MessagePrimitive.Root flexDirection="column" marginBottom={1}>
+      <Text bold color={role === "user" ? "green" : "blue"}>
+        {role === "user" ? "You" : "Agent"}
+      </Text>
+      <MessagePrimitive.Parts>
+        {({ part }) => {
+          if (part.type === "text") return <MarkdownTextPrimitive />;
+          if (part.type === "reasoning")
+            return <Text dimColor>{part.text}</Text>;
+          if (part.type === "tool-call")
+            return part.toolUI ?? <ToolCallPrimitive.Fallback {...part} />;
+          return null;
+        }}
+      </MessagePrimitive.Parts>
+      <ErrorPrimitive.Root>
+        <ErrorPrimitive.Message color="red" />
+      </ErrorPrimitive.Root>
+    </MessagePrimitive.Root>
+  );
+}
+
+const renderMessage = () => <Message />;
+
+function Composer() {
+  const { activeId } = useFocusManager();
+  const [mount, setMount] = useState(0);
+  const hadFocus = useRef(false);
+
+  useEffect(() => {
+    if (activeId !== undefined) {
+      hadFocus.current = true;
+    } else if (hadFocus.current) {
+      hadFocus.current = false;
+      setMount((n) => n + 1);
+    }
+  }, [activeId]);
+
+  return (
+    <Box borderStyle="round" borderColor="gray" paddingX={1}>
+      <ComposerPrimitive.Input
+        key={mount}
+        submitOnEnter
+        placeholder="Message"
+      />
     </Box>
   );
 }
 
-export function TerminalThread() {
+export function Thread() {
   return (
     <ThreadPrimitive.Root flexDirection="column">
       <AuiIf condition={(s) => s.thread.isEmpty}>
-        <Text dimColor>Send a message to begin.</Text>
+        <Text dimColor>Ask for a change in this project.</Text>
       </AuiIf>
-      <ThreadPrimitive.Messages>{() => <Message />}</ThreadPrimitive.Messages>
+      <ThreadPrimitive.Messages windowSize={10}>
+        {renderMessage}
+      </ThreadPrimitive.Messages>
       <LoadingPrimitive.Root gap={1}>
-        <LoadingPrimitive.Spinner variant="bar" />
+        <LoadingPrimitive.Spinner />
         <LoadingPrimitive.Text />
         <LoadingPrimitive.ElapsedTime />
       </LoadingPrimitive.Root>
-      <Box borderStyle="round" borderColor="gray" paddingX={1}>
-        <Text color="gray">{"> "}</Text>
-        <ComposerPrimitive.Input submitOnEnter placeholder="Message..." autoFocus />
-      </Box>
+      <Composer />
     </ThreadPrimitive.Root>
   );
 }
 ```
 
-The simple message example deliberately renders only text parts. Use `MessagePrimitive.Parts` when you need tool calls, attachments, data, sources, or reasoning. Its default terminal safe renderers handle those part types, and [primitives](./references/primitives.md) shows the component map.
+```tsx title="src/index.tsx"
+import { render } from "ink";
+import { App } from "./app.js";
 
-## Terminal input behavior
-
-`ComposerPrimitive.Input` is a composer bound `TextInput`. It is a controlled line editor, not Ink's nonexistent native input. `submitOnEnter` sends the current composer text. With `multiLine`, Enter inserts a newline unless `submitOnEnter` is enabled, in which case Shift Enter inserts a newline when the terminal distinguishes it. `Ctrl J` inserts a newline only in multiline mode and never submits a single line input.
-
-- Left, Right, Backspace, Delete, and `Ctrl D` operate on one grapheme, so an emoji, ZWJ sequence, combining character, or CJK ideograph is never split.
-- Home and End select the whole buffer in single line mode or the current line in multiline mode. `Ctrl A` and `Ctrl E` always select the current line boundary.
-- Up and Down navigate multiline rows while preserving the terminal display column, calculated from grapheme widths rather than UTF 16 offsets.
-- `Ctrl W`, `Alt B`, `Alt F`, and `Alt D` navigate or delete by `Intl.Segmenter` word boundaries. `Ctrl U` and `Ctrl K` kill to the current boundary. At multiline end of line, `Ctrl K` joins the next line.
-
-Meta bindings need a terminal that emits Escape prefixed sequences. In macOS Terminal, enable “Use Option as Meta key” for the Alt bindings. Shift Enter requires CSI u support, including iTerm2 3.4 or newer, kitty, and foot. Other terminals treat it as Enter and use `submitOnEnter` behavior. See [primitives](./references/primitives.md) for `TextInput` outside a composer.
-
-## Markdown in the terminal
-
-Pass accumulated text to `MarkdownText` from `@assistant-ui/react-ink-markdown`. It produces terminal styled output rather than HTML or a React DOM tree. The package also exports `MarkdownTextPrimitive`, `useShikiHighlighter`, and theme types for a custom renderer, but start with `MarkdownText` unless you need to change its rendering pipeline.
-
-```tsx
-import { MarkdownText } from "@assistant-ui/react-ink-markdown";
-
-export function AssistantReply({ text }: { text: string }) {
-  return <MarkdownText text={text} />;
+if (!process.stdin.isTTY) {
+  console.error("Run this command in an interactive terminal.");
+  process.exit(1);
 }
+
+render(<App />);
 ```
 
-## Common Gotchas
+`read_file` runs without asking, so the model provider can see any file in the folder, `.env` included. Add it to `toolApproval` if that is too much. A `write_file` call shows its arguments with Allow and Deny. The user moves to one with Tab and presses Enter.
 
-**The terminal app sends requests to its own process instead of the backend**
+## Rules
 
-- `AssistantChatTransport` needs an absolute `api` URL such as `http://localhost:3000/api/chat`. Host the AI SDK route separately from the Ink process.
+- Render tool calls yourself. Without a renderer or a fallback, `MessagePrimitive.Parts` shows nothing for a tool call.
+- Put text in `Text` and layout in `Box`. Ink throws for text outside of `Text`.
+- Render `ErrorPrimitive` in the message. Otherwise a failed request leaves an empty answer.
+- Pass `ThreadPrimitive.Messages` a stable function, defined outside of the component. A new one on every render redraws every message.
+- Set `windowSize` for real use. When the live part is taller than the terminal, Ink repaints all of it on every token. Older messages are printed once into the scrollback and do not change after that.
+- Print with `console.log` if you must. Ink moves it above the interface. `process.stdout.write` breaks the frame.
 
-**A web Thread or shadcn element renders nothing in the CLI**
+## Keys and focus
 
-- Browser elements require the DOM and CSS. Rebuild the surface with Ink `Box`, `Text`, and `@assistant-ui/react-ink` primitives.
+One element has the focus, and only it receives keys. The composer takes the focus when it mounts. Tab and Shift Tab move on, and buttons react to Enter and Space.
 
-**A primitive or state hook throws about missing runtime context**
+Escape removes the focus from everything. So does a focused button that disappears, such as Allow once it was pressed. What the user types then goes nowhere until the next Tab. The `Composer` above prevents that: when nothing has the focus, it mounts the input again, and `autoFocus` (on by default) takes the focus back. The draft stays, because it lives in the runtime.
 
-- Mount it under `AssistantRuntimeProvider runtime={runtime}`. `ThreadPrimitive.Messages` and `MessagePrimitive.Parts` also create the item scopes their children read.
+The composer's keys, multiline input and slash commands are in [primitives](./references/primitives.md#composer).
 
-**Enter does not send or inserts a newline unexpectedly**
+## Gotchas
 
-- `submitOnEnter` is false by default. Combine it with `multiLine` only when Enter should send and Shift Enter should insert a newline on capable terminals.
+| Symptom | Cause | Fix |
+| --- | --- | --- |
+| `Failed to parse URL from /api/chat` | A terminal process has no origin | Pass an absolute URL to the transport |
+| Enter does nothing | `submitOnEnter` is off by default, or a run is active and the runtime has no queue | Turn it on, and offer a way to stop |
+| Keys have no effect after Escape or an approval | Nothing has the focus | The `Composer` above, or Tab |
+| `Raw mode is not supported on the current process.stdin` | Input is piped, or there is no terminal | Check `process.stdin.isTTY` before `render` |
+| A tool of the toolkit never runs with `useLocalRuntime` | That runtime leaves tools to the adapter | Run them in the adapter, see [custom-backend](./references/custom-backend.md#your-own-adapter) |
+| An element from the assistant-ui registry fails to render | It targets the browser | Compose the terminal primitives |
 
-**Emoji deletion corrupts the visible input or vertical navigation lands in the wrong place**
+## References
 
-- Use `ComposerPrimitive.Input` or exported `TextInput`. Their buffer uses grapheme segmentation and terminal display widths. Do not substitute character index arithmetic.
+- [primitives](./references/primitives.md): every namespace with its parts, composer keys, slash commands, markdown, diffs, checklists, status bar.
+- [hooks](./references/hooks.md): state, tools in one process, notifications, voice.
+- [adapters](./references/adapters.md): threads on disk, titles, attachments from file paths, clipboard.
+- [custom-backend](./references/custom-backend.md): HTTP backends, headers, your own adapter, threads on a server.
+- [migration](./references/migration.md): bring an existing web chat to the terminal.
 
-**Thread data disappears after restarting the CLI**
+## Related skills
 
-- `useLocalRuntime` is process memory. Use `createFileStorageAdapter` for one local process or a `RemoteThreadListAdapter` for backend owned metadata.
-
-**Markdown was imported from the web package**
-
-- Import `MarkdownText` from `@assistant-ui/react-ink-markdown`, which emits terminal formatting. Web markdown renderers target the DOM.
-
-## Related Skills
-
-- [setup](../setup/SKILL.md) -- CLI scaffolding, browser setup, and package installation
-- [runtime](../runtime/SKILL.md) -- shared assistant-ui runtime, state, threads, and transport design
-- [primitives](../primitives/SKILL.md) -- browser unstyled primitives when the target is not a terminal
-- [tools](../tools/SKILL.md) -- toolkit definitions and tool call renderers that also work in Ink
-- [markdown](../markdown/SKILL.md) -- browser markdown renderers and source display
+- [tools](../tools/SKILL.md): define tools and approvals.
+- [runtime](../runtime/SKILL.md): the runtimes and adapters shared with the web.
+- [streaming](../streaming/SKILL.md): protocols for a custom backend.

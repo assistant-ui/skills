@@ -1,76 +1,89 @@
 # Helicone
 
-Helicone is a provider proxy. Point the provider client at its gateway and add its authentication header to record cost, latency, prompts, completions, and request diffs. It is independent of the assistant-ui runtime and can pair with AI SDK, LangGraph, Mastra, or another server backend.
+Helicone sits between your server and the model provider and logs each request with its cost, latency, prompt and answer. There is no tracing code: only the provider's base URL and a header change. It sees single requests, not the tree of an agent run. For that, use [Langfuse](./langfuse.md) or [LangSmith](./langsmith.md).
 
-## Environment
+## OpenAI through the proxy
 
-```sh
+```bash title=".env.local"
 HELICONE_API_KEY=sk-helicone-...
 OPENAI_API_KEY=sk-...
 ```
 
-Both keys stay on the server. The Helicone proxy receives the provider key, so neither value belongs in a client component.
-
-## AI SDK route
-
-Create an OpenAI provider with Helicone's base URL and the `Helicone-Auth` header. `createOpenAI` still reads `OPENAI_API_KEY` and sends the provider authorization header.
-
-```ts
+```ts title="lib/openai.ts"
 import { createOpenAI } from "@ai-sdk/openai";
-import { streamText, convertToModelMessages } from "ai";
-import type { UIMessage } from "ai";
 
-const openai = createOpenAI({
+export const openai = createOpenAI({
   baseURL: "https://oai.helicone.ai/v1",
-  headers: {
-    "Helicone-Auth": `Bearer ${process.env.HELICONE_API_KEY}`,
-  },
+  headers: { "Helicone-Auth": `Bearer ${process.env.HELICONE_API_KEY}` },
 });
+```
+
+Import this `openai` in the chat route instead of the one from `@ai-sdk/openai`. The provider still sends `OPENAI_API_KEY` as the `Authorization` header, and Helicone passes it on. Streaming and tool calls work as before.
+
+Add the user and the conversation per request:
+
+```ts title="app/api/chat/route.ts"
+import {
+  convertToModelMessages,
+  createUIMessageStreamResponse,
+  streamText,
+  toUIMessageStream,
+  type UIMessage,
+} from "ai";
+import { openai } from "@/lib/openai";
+import { getSession } from "@/lib/session";
 
 export async function POST(req: Request) {
-  const { messages }: { messages: UIMessage[] } = await req.json();
+  const session = await getSession();
+  if (!session) return new Response("Unauthorized", { status: 401 });
+
+  const { id, messages }: { id: string; messages: UIMessage[] } =
+    await req.json();
 
   const result = streamText({
-    model: openai("gpt-5.6-luna"),
+    model: openai("gpt-6-luna"),
     messages: await convertToModelMessages(messages),
+    abortSignal: req.signal,
+    headers: {
+      "Helicone-User-Id": session.userId,
+      "Helicone-Session-Id": id,
+      "Helicone-Session-Name": "chat",
+      "Helicone-Property-Environment": process.env.NODE_ENV,
+    },
   });
 
-  return result.toUIMessageStreamResponse();
+  return createUIMessageStreamResponse({
+    stream: toUIMessageStream({ stream: result.stream }),
+  });
 }
 ```
 
-## OpenAI SDK route
+| Header | Effect |
+| --- | --- |
+| `Helicone-Auth` | Your Helicone key. Required on every request. |
+| `Helicone-User-Id` | Cost and usage per user |
+| `Helicone-Session-Id`, `Helicone-Session-Name` | Groups the requests of one conversation |
+| `Helicone-Property-<Name>` | A custom filter |
+| `Helicone-Omit-Request`, `Helicone-Omit-Response` | Set to `true` to keep the body out of the log |
 
-For a route that calls the OpenAI SDK directly, set the same base URL and header on that client. The response must still be adapted into the stream your UI runtime expects.
+## The AI gateway
 
-```ts
-import OpenAI from "openai";
+Helicone maintains the proxy but no longer develops it, and recommends its AI gateway. The gateway is one OpenAI-compatible endpoint for many providers, with fallbacks. It takes your Helicone key, and the provider keys are stored in Helicone or billed through it:
 
-const openai = new OpenAI({
-  baseURL: "https://oai.helicone.ai/v1",
-  defaultHeaders: {
-    "Helicone-Auth": `Bearer ${process.env.HELICONE_API_KEY}`,
-  },
+```ts title="lib/gateway.ts"
+import { createOpenAI } from "@ai-sdk/openai";
+
+export const gateway = createOpenAI({
+  baseURL: "https://ai-gateway.helicone.ai/v1",
+  apiKey: process.env.HELICONE_API_KEY!,
 });
-
-export async function POST(req: Request) {
-  const { messages } = await req.json();
-  const stream = await openai.chat.completions.create({
-    model: "gpt-5.6-luna",
-    messages,
-    stream: true,
-  });
-
-  return new Response(stream.toReadableStream());
-}
 ```
 
-## Per request metadata
+Choose it for a new integration when you want Helicone to hold the provider keys or to switch models without code changes. Keep the proxy when requests must use your own provider account directly. The gateway only serves the models in [Helicone's registry](https://helicone.ai/models), under its names, so check that the model is listed.
 
-Add `Helicone-User-Id`, `Helicone-Property-*`, or session headers to the same header object to filter and aggregate requests in Helicone. The request still streams and tool calls and attachments retain their normal provider behavior because the proxy preserves the upstream request shape.
+## Gotchas
 
-## Verify
-
-Send a message and inspect the Helicone dashboard after a few seconds. The request host must be `oai.helicone.ai`, not `api.openai.com`. Confirm that the outgoing request carries `Helicone-Auth` and the provider `Authorization` header, then confirm token counts, latency, prompt, and completion are present in the dashboard.
-
-For Anthropic, Gemini, or another provider, use that provider's Helicone gateway URL. The `Helicone-Auth` header remains the integration point.
+- **Requests are missing from the dashboard.** The route still imports `openai` from `@ai-sdk/openai`. Import your configured provider.
+- **401 from the provider.** The proxy needs both keys. `Helicone-Auth` does not replace `OPENAI_API_KEY`.
+- **Another provider** has its own proxy URL, for example `https://anthropic.helicone.ai/v1` with `createAnthropic`. See Helicone's [AI SDK page](https://docs.helicone.ai/getting-started/integration-method/vercelai).
+- **Helicone sits in the request path.** An outage or a wrong key there stops the chat, which is not the case with Langfuse or LangSmith.

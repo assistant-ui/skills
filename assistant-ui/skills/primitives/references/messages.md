@@ -1,226 +1,206 @@
-# Message flows and long threads
+# Message features
 
-Messages can be edited and branched without replacing the rest of the primitive tree. This reference covers editing, branch navigation, timing metadata, large thread rendering, scroll behavior, and image parts.
+What to add around the content of a message: editing, versions, timing, sending state and nested conversations. Rendering the content itself is in [message](./message.md).
 
 ## Contents
 
+- [Choose the component per message](#choose-the-component-per-message)
 - [Editing](#editing)
-- [Branching](#branching)
-- [Message timing](#message-timing)
-- [Virtualization](#virtualization)
-- [Scrollbars and scroll behavior](#scrollbars-and-scroll-behavior)
-- [Image generation](#image-generation)
+- [Branches](#branches)
+- [Content after the answer completes](#content-after-the-answer-completes)
+- [Messages that are still sending](#messages-that-are-still-sending)
+- [Timing](#timing)
+- [Stalled output](#stalled-output)
+- [Nested conversations](#nested-conversations)
+- [Voice transcripts](#voice-transcripts)
 
-## Editing
+## Choose the component per message
 
 ```tsx
-import {
-  ActionBarPrimitive,
-  ComposerPrimitive,
-  MessagePrimitive,
-  ThreadPrimitive,
-  useAui,
-} from "@assistant-ui/react";
+import { ThreadPrimitive } from "@assistant-ui/react";
 
-function ThreadMessages() {
+export function MessageList() {
   return (
     <ThreadPrimitive.Messages>
       {({ message }) => {
-        if (message.role === "user" && message.composer.isEditing) {
-          return <UserEditComposer />;
-        }
-        return message.role === "user" ? <UserMessage /> : <AssistantMessage />;
+        if (message.composer.isEditing) return <EditComposer />;
+        if (message.role === "user") return <UserMessage />;
+        if (message.role === "assistant") return <AssistantMessage />;
+        return null;
       }}
     </ThreadPrimitive.Messages>
   );
 }
+```
 
-function UserMessage() {
-  return (
-    <MessagePrimitive.Root>
-      <MessagePrimitive.Parts />
-      <ActionBarPrimitive.Root>
-        <ActionBarPrimitive.Edit>Edit</ActionBarPrimitive.Edit>
-      </ActionBarPrimitive.Root>
-    </MessagePrimitive.Root>
-  );
-}
+System messages reach this function too, so decide what to do with them. Check `isEditing` before the role, because any message can be edited.
 
-function UserEditComposer() {
+Each component starts with `MessagePrimitive.Root`. It sets `data-message-id`, tracks hover for `autohide` action bars, and takes part in turn anchoring, so a replacement element must keep its ref and props.
+
+## Editing
+
+`ActionBarPrimitive.Edit` opens the message's own edit composer. The message then reports `composer.isEditing`, and the list above swaps in a component built from `ComposerPrimitive` inside `MessagePrimitive.Root`:
+
+```tsx
+import { ComposerPrimitive, MessagePrimitive } from "@assistant-ui/react";
+
+export function EditComposer() {
   return (
     <MessagePrimitive.Root>
       <ComposerPrimitive.Root>
-        <ComposerPrimitive.Input />
+        <ComposerPrimitive.Input aria-label="Edit message" autoFocus />
         <ComposerPrimitive.Cancel>Cancel</ComposerPrimitive.Cancel>
-        <ComposerPrimitive.Send>Save</ComposerPrimitive.Send>
+        <ComposerPrimitive.Send>Update</ComposerPrimitive.Send>
       </ComposerPrimitive.Root>
     </MessagePrimitive.Root>
   );
 }
+```
 
-function EditButton() {
-  const aui = useAui();
-  return <button onClick={() => aui.composer.beginEdit()}>Edit</button>;
+- Sending an edit adds a sibling message and runs again from there. The original and everything after it stay available as the other branch.
+- The draft starts with the message's text, attachments and quote. Parts that are not text are kept when it is sent.
+- `Edit` is disabled when `s.thread.capabilities.edit` is `false`. With an external store that means no `onEdit`.
+- `Edit` stays enabled during a run, but `Send` in the edit composer is disabled until the run ends unless the runtime has a message queue. Hide `Edit` with `hideWhenRunning` on the action bar if that is confusing.
+- To open the editor from code, call `aui.composer.beginEdit()` with `useAui()` inside the message.
+
+## Branches
+
+Editing a user message or regenerating an answer creates a version next to the old one. The picker belongs on both roles:
+
+```tsx
+import { BranchPickerPrimitive } from "@assistant-ui/react";
+
+export function BranchPicker() {
+  return (
+    <BranchPickerPrimitive.Root hideWhenSingleBranch>
+      <BranchPickerPrimitive.Previous aria-label="Previous version">
+        {"<"}
+      </BranchPickerPrimitive.Previous>
+      <BranchPickerPrimitive.Number /> / <BranchPickerPrimitive.Count />
+      <BranchPickerPrimitive.Next aria-label="Next version">
+        {">"}
+      </BranchPickerPrimitive.Next>
+    </BranchPickerPrimitive.Root>
+  );
 }
 ```
 
-`ActionBarPrimitive.Edit` calls `aui.composer.beginEdit()` for the current user message. The edit composer must render within that message's `MessagePrimitive.Root`, where the same composer primitives save the replacement or `Cancel` restores the original text. Editing during an active assistant stream cancels that run and starts a new branch. Use `AuiIf condition={(s) => !s.thread.isRunning}` if the product should block that action.
+`Number` and `Count` render bare text and take no props; wrap them in a `span` to style them. `Previous` and `Next` are disabled at the ends, when the runtime cannot switch branches, and during a run unless it reports `switchBranchDuringRun`. From code, call `aui.message.switchToBranch({ position: "next" })` or pass a `branchId`.
 
-## Branching
+With an external store, the buttons stay disabled until the adapter has `setMessages`. See [runtime](../../runtime/SKILL.md).
+
+## Content after the answer completes
+
+`status` exists on assistant messages only, so check the role first:
 
 ```tsx
-import {
-  ActionBarPrimitive,
-  BranchPickerPrimitive,
-  MessagePrimitive,
-  useAui,
-} from "@assistant-ui/react";
+import { AuiIf } from "@assistant-ui/react";
 
-function AssistantMessage() {
+export function WhenAnswered({ children }: { children: React.ReactNode }) {
   return (
-    <MessagePrimitive.Root>
+    <AuiIf
+      condition={(s) =>
+        s.message.role === "assistant" && s.message.status?.type === "complete"
+      }
+    >
+      {children}
+    </AuiIf>
+  );
+}
+```
+
+`status.type` is `running`, `requires-action` (a tool waits for the user), `complete`, or `incomplete` with a `reason` such as `cancelled` or `error`.
+
+## Messages that are still sending
+
+When attachments need uploading, the sent message appears in the thread at once and carries `message.submission` until the runtime takes it. Dim it, and read `attachment.status` before `attachment.content`:
+
+```tsx
+import { MessagePrimitive, useAuiState } from "@assistant-ui/react";
+
+export function UserMessage() {
+  const isSending = useAuiState((s) => s.message.submission !== undefined);
+
+  return (
+    <MessagePrimitive.Root className={isSending ? "opacity-60" : undefined}>
+      <MessagePrimitive.Attachments>
+        {({ attachment }) => {
+          if (attachment.status.type !== "complete")
+            return <p>{attachment.name} (uploading)</p>;
+          const image = attachment.content?.find((c) => c.type === "image");
+          return image ? (
+            <img src={image.image} alt={attachment.name} />
+          ) : (
+            <p>{attachment.name}</p>
+          );
+        }}
+      </MessagePrimitive.Attachments>
       <MessagePrimitive.Parts />
-      <BranchPickerPrimitive.Root hideWhenSingleBranch>
-        <BranchPickerPrimitive.Previous>Previous</BranchPickerPrimitive.Previous>
-        <BranchPickerPrimitive.Number /> / <BranchPickerPrimitive.Count />
-        <BranchPickerPrimitive.Next>Next</BranchPickerPrimitive.Next>
-      </BranchPickerPrimitive.Root>
-      <ActionBarPrimitive.Root>
-        <ActionBarPrimitive.Reload>Regenerate</ActionBarPrimitive.Reload>
-      </ActionBarPrimitive.Root>
     </MessagePrimitive.Root>
   );
 }
-
-function BranchButton({ branchId }: { branchId: string }) {
-  const aui = useAui();
-  return (
-    <button onClick={() => aui.message.switchToBranch({ branchId })}>
-      Open branch
-    </button>
-  );
-}
 ```
 
-Editing a user message and reloading an assistant message create branches. `BranchPickerPrimitive` automatically disables movement at a boundary and while the thread is running unless the runtime supports switching during a run. `aui.message.switchToBranch({ branchId })` needs a `MessagePrimitive.Root` context and a branch id from the current message's branch data.
+If the send fails or the user stops it, the message disappears from the thread and its content returns to the composer. `Edit` is disabled while a message is sending.
 
-## Message timing
+## Timing
+
+`useMessageTiming()` returns the stream metrics of an assistant message, or `undefined` when the runtime recorded none:
 
 ```tsx
 import { useMessageTiming } from "@assistant-ui/react";
 
-function MessageTiming() {
+export function MessageStats() {
   const timing = useMessageTiming();
   if (!timing?.totalStreamTime) return null;
 
   return (
-    <span>
-      {Math.round(timing.totalStreamTime)}ms
-      {timing.tokensPerSecond != null && `, ${timing.tokensPerSecond.toFixed(1)} tok/s`}
-    </span>
+    <small>
+      {(timing.totalStreamTime / 1000).toFixed(1)}s
+      {timing.tokensPerSecond !== undefined &&
+        `, ${timing.tokensPerSecond.toFixed(0)} tokens/s`}
+    </small>
   );
 }
 ```
 
-Use `useMessageTiming` inside an assistant `MessagePrimitive.Root`. It returns `undefined` for a non assistant message or when the runtime has no data. `streamStartTime`, `firstTokenTime`, `totalStreamTime`, `tokenCount`, `tokensPerSecond`, `totalChunks`, and `toolCallCount` support a custom status label. AI SDK runtimes collect elapsed timing automatically, while token throughput requires usage metadata from the route.
+`firstTokenTime` and `totalStreamTime` are durations in milliseconds; `streamStartTime` is a timestamp. With `useChatRuntime` the token counts are estimated from the text length, so label them as approximate. `useLocalRuntime` and external stores only have timing when you set `metadata.timing` yourself.
 
-## Virtualization
+For one tool call, `useToolCallElapsed()` returns its duration in milliseconds and ticks while it runs.
+
+## Stalled output
+
+`unstable_useMessageStallDetection` reports when a running message has not changed for a while, for example during a slow tool call. Like every `unstable_` export, it can change in any release.
 
 ```tsx
-import { useRef } from "react";
-import { useVirtualizer } from "@tanstack/react-virtual";
-import {
-  ThreadPrimitive,
-  useAuiState,
-} from "@assistant-ui/react";
+import { unstable_useMessageStallDetection } from "@assistant-ui/react";
 
-const MESSAGE_COMPONENTS = { UserMessage, AssistantMessage };
-
-function VirtualizedMessages() {
-  const scrollRef = useRef<HTMLDivElement>(null);
-  const messageCount = useAuiState((s) => s.thread.messages.length);
-  const virtualizer = useVirtualizer({
-    count: messageCount,
-    getScrollElement: () => scrollRef.current,
-    estimateSize: () => 120,
-    overscan: 5,
-  });
-  const items = virtualizer.getVirtualItems();
-  const paddingTop = items[0]?.start ?? 0;
-  const paddingBottom = Math.max(
-    0,
-    virtualizer.getTotalSize() - (items.at(-1)?.end ?? 0),
-  );
-
-  return (
-    <ThreadPrimitive.ViewportProvider>
-      <div ref={scrollRef} className="h-full overflow-y-auto">
-        <div style={{ paddingTop, paddingBottom }}>
-          {items.map((item) => (
-            <div key={item.key} ref={virtualizer.measureElement} data-index={item.index}>
-              <ThreadPrimitive.MessageByIndex
-                index={item.index}
-                components={MESSAGE_COMPONENTS}
-              />
-            </div>
-          ))}
-        </div>
-      </div>
-    </ThreadPrimitive.ViewportProvider>
-  );
+export function StillWorking() {
+  const { stalled } = unstable_useMessageStallDetection({ thresholdMs: 4000 });
+  return stalled ? <p role="status">Still working</p> : null;
 }
 ```
 
-Use `@tanstack/react-virtual` only when mounting or updating the full thread is the bottleneck. The virtual rows stay in normal document flow between padding spacers so measured message heights remain correct. A virtualized scroller owns its scroll element, so use `ViewportProvider` instead of `Viewport` and implement the product's auto follow, measurement guard, and run start jump there. The id based `unstable_useThreadMessageIds` and `Unstable_MessageById` pairing is more resilient to insertions, but `MessageByIndex` is appropriate when a virtual row already has a stable index.
+## Nested conversations
 
-## Scrollbars and scroll behavior
+A tool call that ran a sub-agent can carry its conversation in `part.messages`. Inside that tool call's UI, `MessagePartPrimitive.Messages` renders it with the same message components:
 
 ```tsx
-import { ScrollArea as ScrollAreaPrimitive } from "radix-ui";
-import { ScrollBar } from "@/components/ui/scroll-area";
-import { ThreadPrimitive } from "@assistant-ui/react";
+import { MessagePartPrimitive } from "@assistant-ui/react";
 
-function ScrollableThread() {
+export function SubAgentTranscript() {
   return (
-    <ScrollAreaPrimitive.Root asChild>
-      <ThreadPrimitive.Root className="flex h-full flex-col">
-        <ScrollAreaPrimitive.Viewport asChild className="thread-viewport">
-          <ThreadPrimitive.Viewport
-            turnAnchor="top"
-            autoScroll={false}
-            scrollToBottomOnRunStart
-            scrollToBottomOnThreadSwitch
-            scrollToBottomOnInitialize={false}
-          >
-            <ThreadPrimitive.Messages>{() => <Message />}</ThreadPrimitive.Messages>
-            <ThreadPrimitive.ViewportFooter className="sticky bottom-0">
-              <ThreadPrimitive.ScrollToBottom>Jump to latest</ThreadPrimitive.ScrollToBottom>
-              <Composer />
-            </ThreadPrimitive.ViewportFooter>
-          </ThreadPrimitive.Viewport>
-        </ScrollAreaPrimitive.Viewport>
-        <ScrollBar />
-      </ThreadPrimitive.Root>
-    </ScrollAreaPrimitive.Root>
+    <MessagePartPrimitive.Messages>
+      {({ message }) =>
+        message.role === "user" ? <UserMessage /> : <AssistantMessage />
+      }
+    </MessagePartPrimitive.Messages>
   );
 }
 ```
 
-`Viewport` follows streamed content unless the reader has scrolled up. `autoScroll` defaults to `true` for `turnAnchor="bottom"` and `false` for `turnAnchor="top"`; `scrollToBottomOnRunStart`, `scrollToBottomOnInitialize`, and `scrollToBottomOnThreadSwitch` control those explicit events. `ScrollToBottom` is hidden when the viewport is already pinned. A Radix scroll area needs its viewport wrapped with `asChild`, and its intermediate content node needs the layout styles described in the [custom scrollbar guide](https://www.assistant-ui.com/docs/guides/scrollbar).
+The nested thread is read-only. `s.thread.tasks` lists every such call in the thread. See [tools](../../tools/SKILL.md) for producing them.
 
-## Image generation
+## Voice transcripts
 
-```tsx
-import { Image } from "@/components/assistant-ui/elements/image";
-import { MessagePrimitive } from "@assistant-ui/react";
-
-function AssistantImageMessage() {
-  return (
-    <MessagePrimitive.Root>
-      <MessagePrimitive.Parts components={{ Image }} />
-    </MessagePrimitive.Root>
-  );
-}
-```
-
-Store a generated URL or data URI as an `image` message part. The local `Image` renderer handles running, content filter, preview, and zoom states; `Image.Actions` adds copy, download, and optional regeneration controls. Import it from `@/components/assistant-ui/elements/image`, never from `@assistant-ui/ui`. The image-generation guide's package import is stale relative to the current element contract.
+Messages spoken in a realtime voice session have `message.metadata.modality === "voice"`. They cannot be edited, so render them without an edit button and, if you like, in a compact style.

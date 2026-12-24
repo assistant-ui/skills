@@ -1,123 +1,269 @@
-| Section | Element | Registry item | File installed | What it is |
-|---|---|---|---|---|
-| Reasoning | [Loader](https://www.assistant-ui.com/elements/loading-state) | `elements-loading-state` | `components/assistant-ui/elements/loading-state.tsx` | A pixel matrix that keeps time while the model has nothing to show yet. |
-| Reasoning | [Thinking indicator](https://www.assistant-ui.com/elements/thinking-indicator) | `elements-thinking-indicator` | `components/assistant-ui/elements/thinking-indicator.tsx` | A live status line that names what the agent is doing right now, with elapsed time. |
-| Reasoning | [Streaming text](https://www.assistant-ui.com/elements/streaming-text) | `elements-streaming-text` | `components/assistant-ui/elements/streaming-text.tsx` | Tokens arrive softly: the newest words land in blue and settle into ink. |
-| Reasoning | [Typing indicator](https://www.assistant-ui.com/elements/typing-indicator) | `elements-typing-indicator` | `components/assistant-ui/elements/typing-indicator.tsx` | The classic three dots, tuned to read as presence rather than noise. |
-| Reasoning | [Reasoning effort](https://www.assistant-ui.com/elements/reasoning-effort) | `elements-reasoning-effort` | `components/assistant-ui/elements/reasoning-effort.tsx` | How hard to think, and how much of that budget the run actually spent. |
-| Reasoning | [Guardrail notice](https://www.assistant-ui.com/elements/guardrail-notice) | `elements-guardrail-notice` | `components/assistant-ui/elements/guardrail-notice.tsx` | A refusal in its own shape, with the nearest thing it can do instead. |
-| Messages | [Message pair](https://www.assistant-ui.com/elements/message-pair) | `elements-message-pair` | `components/assistant-ui/elements/message-pair.tsx` | A user bubble and a streaming assistant reply, with actions that appear on hover. |
-| Messages | [Message branches](https://www.assistant-ui.com/elements/message-branches) | `elements-message-branches` | `components/assistant-ui/elements/message-branches.tsx` | Navigate between regenerated versions of the same answer without losing your place. |
-| Messages | [Message actions](https://www.assistant-ui.com/elements/message-actions) | `elements-message-actions` | `components/assistant-ui/elements/message-actions.tsx` | Copy, rate, and regenerate. Each action confirms itself with a small state change. |
-| Messages | [Error state](https://www.assistant-ui.com/elements/error-state) | `elements-error-state` | `components/assistant-ui/elements/error-state.tsx` | A quiet failure banner with a retry path, not a modal in your face. |
-| Messages | [Message queue](https://www.assistant-ui.com/elements/message-queue) | `elements-message-queue` | `components/assistant-ui/elements/message-queue.tsx` | Turns you typed while a run was in flight, stacked and cancelable until it finishes. |
-| Messages | [Edit a sent message](https://www.assistant-ui.com/elements/edit-message) | `elements-edit-message` | `components/assistant-ui/elements/edit-message.tsx` | Rewrite a turn in place, told up front how many replies the edit throws away. |
-| Messages | [Feedback dialog](https://www.assistant-ui.com/elements/feedback-dialog) | `elements-feedback-dialog` | `components/assistant-ui/elements/feedback-dialog.tsx` | A thumbs-down that asks why, so the signal arrives with a reason attached. |
-| Messages | [Stopped run](https://www.assistant-ui.com/elements/stopped-run) | `elements-stopped-run` | `components/assistant-ui/elements/stopped-run.tsx` | You pressed stop. The half-written answer stays, and continuing is one tap away. |
-| Messages | [Timestamps](https://www.assistant-ui.com/elements/day-separator) | `elements-day-separator` | `components/assistant-ui/elements/day-separator.tsx` | Chronology in a long thread: days marked, times on hover. |
-| Messages | [Speaker identity](https://www.assistant-ui.com/elements/speaker-identity) | `elements-speaker-identity` | `components/assistant-ui/elements/speaker-identity.tsx` | Who is talking, once a thread holds more than a user and one model. |
-| Messages | [Regenerate with](https://www.assistant-ui.com/elements/regenerate-menu) | `elements-regenerate-menu` | `components/assistant-ui/elements/regenerate-menu.tsx` | Fork the same turn to a different model instead of rolling the same dice. |
-| Messages | [Confidence](https://www.assistant-ui.com/elements/confidence-marker) | `elements-confidence-marker` | `components/assistant-ui/elements/confidence-marker.tsx` | Which claims came from a source, which were inferred, and which are guesses. |
-| Tool use | [Tool call](https://www.assistant-ui.com/elements/tool-call) | `elements-tool-call` | `components/assistant-ui/elements/tool-call.tsx` | One tool invocation with its request and result tucked behind a disclosure. |
-| Tool use | [Tool timeline](https://www.assistant-ui.com/elements/tool-timeline) | `elements-tool-timeline` | `components/assistant-ui/elements/tool-timeline.tsx` | A whole working session summarized as verbs, targets, and file stats. |
-| Tool use | [Terminal block](https://www.assistant-ui.com/elements/terminal-block) | `elements-terminal-block` | `components/assistant-ui/elements/terminal-block.tsx` | Command output that streams line by line and ends with an exit status. |
-| Tool use | [Code diff](https://www.assistant-ui.com/elements/code-diff) | `elements-code-diff` | `components/assistant-ui/elements/code-diff.tsx` | A unified diff with tinted additions and removals, sized for chat. |
-| Tool use | [Reviewable diff](https://www.assistant-ui.com/elements/reviewable-diff) | `elements-reviewable-diff` | `components/assistant-ui/elements/reviewable-diff.tsx` | The same diff, but each hunk is a decision: keep it, discard it, apply what survived. |
-| Tool use | [File tree](https://www.assistant-ui.com/elements/file-tree) | `elements-file-tree` | `components/assistant-ui/elements/file-tree.tsx` | Everything a run touched, as a tree, with the churn spelled out per file. |
-| Tool use | [Elicitation form](https://www.assistant-ui.com/elements/elicitation-form) | `elements-elicitation-form` | `components/assistant-ui/elements/elicitation-form.tsx` | A server pausing mid-tool-call to ask you for the fields it still needs. |
-| Tool use | [Server panel](https://www.assistant-ui.com/elements/mcp-server-panel) | `elements-mcp-server-panel` | `components/assistant-ui/elements/mcp-server-panel.tsx` | Which servers are connected, what each one brought, and which is still waiting on you. |
-| Tool use | [Tool failure](https://www.assistant-ui.com/elements/tool-error) | `elements-tool-error` | `components/assistant-ui/elements/tool-error.tsx` | One call failed. The error, the attempt count, and a retry that doesn't restart the turn. |
-| Tool use | [Permission grant](https://www.assistant-ui.com/elements/permission-grant) | `elements-permission-grant` | `components/assistant-ui/elements/permission-grant.tsx` | Granting a capability rather than approving one action, with the reach spelled out. |
-| Tool use | [Computer use](https://www.assistant-ui.com/elements/computer-use) | `elements-computer-use` | `components/assistant-ui/elements/computer-use.tsx` | The screen the agent is driving, with a cursor trail and what it is doing right now. |
-| Tool use | [Code runner](https://www.assistant-ui.com/elements/code-runner) | `elements-code-runner` | `components/assistant-ui/elements/code-runner.tsx` | A snippet with a run button, and the output it produced attached below it. |
-| Knowledge | [Web search](https://www.assistant-ui.com/elements/web-search) | `elements-web-search` | `components/assistant-ui/elements/web-search.tsx` | A search query and its results landing one by one as the agent reads. |
-| Knowledge | [Inline citation](https://www.assistant-ui.com/elements/inline-citation) | `elements-inline-citation` | `components/assistant-ui/elements/inline-citation.tsx` | Numbered references inside a sentence, each with a hover preview of its source. |
-| Knowledge | [Image generation](https://www.assistant-ui.com/elements/image-generation) | `elements-image-generation` | `components/assistant-ui/elements/image-generation.tsx` | A dot grid holds the frame while the image resolves out of a blur. |
-| Knowledge | [Retrieval chunks](https://www.assistant-ui.com/elements/retrieval-chunks) | `elements-retrieval-chunks` | `components/assistant-ui/elements/retrieval-chunks.tsx` | The passages a retrieval answer stands on, scored, before the answer itself arrives. |
-| Knowledge | [Document reference](https://www.assistant-ui.com/elements/document-reference) | `elements-document-reference` | `components/assistant-ui/elements/document-reference.tsx` | A document the answer leans on, with the quoted passage and the page to jump to. |
-| Knowledge | [Memory](https://www.assistant-ui.com/elements/memory-chips) | `elements-memory-chips` | `components/assistant-ui/elements/memory-chips.tsx` | What it now remembers about you, written during the turn and removable. |
-| Knowledge | [Research report](https://www.assistant-ui.com/elements/research-report) | `elements-research-report` | `components/assistant-ui/elements/research-report.tsx` | An outline that fills in section by section, each carrying the sources behind it. |
-| Knowledge | [Map](https://www.assistant-ui.com/elements/map-answer) | `elements-map-answer` | `components/assistant-ui/elements/map-answer.tsx` | A location answer: pins, a route between them, and the list they came from. |
-| Structured output | [Data table](https://www.assistant-ui.com/elements/data-table) | `elements-data-table` | `components/assistant-ui/elements/data-table.tsx` | A small comparison table the model can answer with directly. |
-| Structured output | [Number ticker](https://www.assistant-ui.com/elements/number-ticker) | `elements-number-ticker` | `components/assistant-ui/elements/number-ticker.tsx` | Digits that roll into place as a count updates in real time. |
-| Structured output | [Chart](https://www.assistant-ui.com/elements/chart) | `elements-chart` | `components/assistant-ui/elements/chart.tsx` | Area, line, and bars, with points landing one at a time as the series streams in. |
-| Structured output | [Web preview](https://www.assistant-ui.com/elements/web-preview) | `elements-web-preview` | `components/assistant-ui/elements/web-preview.tsx` | Chrome for a sandboxed preview: a URL bar, reload, and open-in-new around a frame you isolate. |
-| Structured output | [Diagram](https://www.assistant-ui.com/elements/diagram) | `elements-diagram` | `components/assistant-ui/elements/diagram.tsx` | A drawn answer with zoom, reset, and a full-bleed view; you hand it the rendered graphic. |
-| Structured output | [Flow graph](https://www.assistant-ui.com/elements/flow-graph) | `elements-flow-graph` | `components/assistant-ui/elements/flow-graph.tsx` | Work as a graph rather than a list: branches that fan out and rejoin. |
-| Structured output | [Activity graph](https://www.assistant-ui.com/elements/activity-graph) | `elements-activity-graph` | `components/assistant-ui/elements/activity-graph.tsx` | A half-year of runs as a calendar of cells, dense where the work was. |
-| Structured output | [Math](https://www.assistant-ui.com/elements/math-block) | `elements-math-block` | `components/assistant-ui/elements/math-block.tsx` | Rendered expressions with the working shown, one step at a time. |
-| Structured output | [Spec sheet](https://www.assistant-ui.com/elements/spec-sheet) | `elements-spec-sheet` | `components/assistant-ui/elements/spec-sheet.tsx` | The most common structured answer after a table: one object, labeled. |
-| Structured output | [Comparison](https://www.assistant-ui.com/elements/comparison-card) | `elements-comparison-card` | `components/assistant-ui/elements/comparison-card.tsx` | Two options weighed side by side, with the pick named and argued. |
-| Structured output | [Timeline](https://www.assistant-ui.com/elements/timeline) | `elements-timeline` | `components/assistant-ui/elements/timeline.tsx` | Events on a time axis, with what already happened and what is still coming. |
-| Structured output | [Job progress](https://www.assistant-ui.com/elements/job-progress) | `elements-job-progress` | `components/assistant-ui/elements/job-progress.tsx` | Work measured in minutes: weighted stages, an ETA, and a way out. |
-| Structured output | [Score breakdown](https://www.assistant-ui.com/elements/score-breakdown) | `elements-score-breakdown` | `components/assistant-ui/elements/score-breakdown.tsx` | A verdict with its arithmetic shown: criteria, weights, and what pulled it down. |
-| Agents | [Agent plan](https://www.assistant-ui.com/elements/agent-plan) | `elements-agent-plan` | `components/assistant-ui/elements/agent-plan.tsx` | A checklist the agent works through, with progress you can glance. |
-| Agents | [Subagent list](https://www.assistant-ui.com/elements/subagent-list) | `elements-subagent-list` | `components/assistant-ui/elements/subagent-list.tsx` | Parallel workers with their own progress, models, and completions. |
-| Agents | [Agent status](https://www.assistant-ui.com/elements/agent-status) | `elements-agent-status` | `components/assistant-ui/elements/agent-status.tsx` | One pill that always answers: what is it doing, and for how long. |
-| Agents | [Approval card](https://www.assistant-ui.com/elements/approval-card) | `elements-approval-card` | `components/assistant-ui/elements/approval-card.tsx` | Human in the loop: the agent asks before it runs anything with side effects. |
-| Agents | [Recommendation card](https://www.assistant-ui.com/elements/recommendation-card) | `elements-recommendation-card` | `components/assistant-ui/elements/recommendation-card.tsx` | The agent proposes a change with its confidence, and waits for a yes. |
-| Agents | [Artifact card](https://www.assistant-ui.com/elements/artifact-card) | `elements-artifact-card` | `components/assistant-ui/elements/artifact-card.tsx` | A generated document as a tangible object, written live and versioned. |
-| Agents | [Todo list](https://www.assistant-ui.com/elements/todo-list) | `elements-todo-list` | `components/assistant-ui/elements/todo-list.tsx` | The agent's own working list, rewritten mid-run as it discovers what else is needed. |
-| Agents | [Agent card](https://www.assistant-ui.com/elements/agent-card) | `elements-agent-card` | `components/assistant-ui/elements/agent-card.tsx` | Who you are about to talk to: its skills, its model, and the endpoint behind it. |
-| Agents | [Handoff](https://www.assistant-ui.com/elements/agent-handoff) | `elements-agent-handoff` | `components/assistant-ui/elements/agent-handoff.tsx` | Control passing between agents, with the reason and what came along. |
-| Agents | [Background runs](https://www.assistant-ui.com/elements/background-inbox) | `elements-background-inbox` | `components/assistant-ui/elements/background-inbox.tsx` | Work still going somewhere else, and the results waiting to be collected. |
-| Agents | [Checkpoints](https://www.assistant-ui.com/elements/checkpoint-history) | `elements-checkpoint-history` | `components/assistant-ui/elements/checkpoint-history.tsx` | Points you can fall back to, with what each one would give back. |
-| Agents | [Schedule](https://www.assistant-ui.com/elements/schedule-card) | `elements-schedule-card` | `components/assistant-ui/elements/schedule-card.tsx` | A run that repeats on its own, with its cadence and how it has been doing. |
-| Observability | [Trace waterfall](https://www.assistant-ui.com/elements/trace-waterfall) | `elements-trace-waterfall` | `components/assistant-ui/elements/trace-waterfall.tsx` | Every span in a run on one time axis, nested, so you can see where it actually went. |
-| Observability | [Cost meter](https://www.assistant-ui.com/elements/cost-meter) | `elements-cost-meter` | `components/assistant-ui/elements/cost-meter.tsx` | What the run spent, split by model, against the session total. |
-| Observability | [Quota banner](https://www.assistant-ui.com/elements/quota-banner) | `elements-quota-banner` | `components/assistant-ui/elements/quota-banner.tsx` | How much is left, when it comes back, and the way to get more. |
-| Composer | [Composer](https://www.assistant-ui.com/elements/composer) | `elements-composer` | `components/assistant-ui/elements/composer.tsx` | The unified input: attachments, commands, mentions, models, voice, and context in one surface. |
-| Composer | [Slash commands](https://www.assistant-ui.com/elements/composer-slash-commands) | `elements-composer` | `components/assistant-ui/elements/composer.tsx` | Type a slash and the command menu floats above the input, filtering as you continue. |
-| Composer | [Mentions](https://www.assistant-ui.com/elements/composer-mentions) | `elements-composer` | `components/assistant-ui/elements/composer.tsx` | Type @ to pull people and agents into the conversation, filtered as you go. |
-| Composer | [Attachments](https://www.assistant-ui.com/elements/composer-attachments) | `elements-composer` | `components/assistant-ui/elements/composer.tsx` | Files stage inside the composer with per-file progress before the message sends. |
-| Composer | [Models](https://www.assistant-ui.com/elements/composer-model-picker) | `elements-composer` | `components/assistant-ui/elements/composer.tsx` | The model lives in the composer rail, one tap away with context at a glance. |
-| Composer | [Dictation](https://www.assistant-ui.com/elements/composer-voice) | `elements-composer` | `components/assistant-ui/elements/composer.tsx` | The mic morphs the input into a live waveform, then lands the transcript as text. |
-| Composer | [Context](https://www.assistant-ui.com/elements/composer-context) | `elements-composer` | `components/assistant-ui/elements/composer.tsx` | A token ring in the rail fills as the conversation grows, warning near the limit. |
-| Composer | [Draft restore](https://www.assistant-ui.com/elements/draft-restore) | `elements-draft-restore` | `components/assistant-ui/elements/draft-restore.tsx` | Come back to a thread and the sentence you never sent is still waiting. |
-| Composer | [Context breakdown](https://www.assistant-ui.com/elements/context-breakdown) | `elements-context-breakdown` | `components/assistant-ui/elements/context-breakdown.tsx` | Where the window actually went: prompt, tools, files, conversation, and what's left. |
-| Composer | [Prompt library](https://www.assistant-ui.com/elements/prompt-library) | `elements-prompt-library` | `components/assistant-ui/elements/prompt-library.tsx` | Prompts you saved, searchable, with their variables shown before you insert one. |
-| Composer | [Command palette](https://www.assistant-ui.com/elements/command-palette) | `elements-command-palette` | `components/assistant-ui/elements/command-palette.tsx` | Everything the app can do, one keystroke away and grouped by where it acts. |
-| Voice | [Voice conversation](https://www.assistant-ui.com/elements/voice-conversation) | `elements-voice-conversation` | `components/assistant-ui/elements/voice-conversation.tsx` | A live call: the orb tracks your voice, the caption names the turn, the transcript follows. |
-| Voice | [Read aloud](https://www.assistant-ui.com/elements/read-aloud) | `elements-read-aloud` | `components/assistant-ui/elements/read-aloud.tsx` | An answer played back, the spoken word lit as it goes, speed under your thumb. |
-| Thread | [Chat panel](https://www.assistant-ui.com/elements/chat-panel) | `elements-chat-panel` | `components/assistant-ui/elements/chat-panel.tsx` | The whole family working together: a message, a pause, a streamed reply. |
-| Thread | [Empty state](https://www.assistant-ui.com/elements/empty-state) | `elements-empty-state` | `components/assistant-ui/elements/empty-state.tsx` | The first screen: a greeting, three ways in, and the composer front and center. |
-| Thread | [Scroll anchor](https://www.assistant-ui.com/elements/scroll-anchor) | `elements-scroll-anchor` | `components/assistant-ui/elements/scroll-anchor.tsx` | Streaming never steals your scroll position; a pill offers the way back down. |
-| Thread | [Canvas](https://www.assistant-ui.com/elements/canvas-split) | `elements-canvas-split` | `components/assistant-ui/elements/canvas-split.tsx` | The thread steps aside and the document takes the room, still being written as you read. |
-| Thread | [Connection state](https://www.assistant-ui.com/elements/connection-state) | `elements-connection-state` | `components/assistant-ui/elements/connection-state.tsx` | The socket drops, the run keeps going on the server, and the stream is picked back up. |
-| Thread | [Shared conversation](https://www.assistant-ui.com/elements/shared-conversation) | `elements-shared-conversation` | `components/assistant-ui/elements/shared-conversation.tsx` | A read-only transcript someone sent you, with a way to pick it up yourself. |
-| Thread | [Search in conversation](https://www.assistant-ui.com/elements/conversation-search) | `elements-conversation-search` | `components/assistant-ui/elements/conversation-search.tsx` | Find inside a long thread, with every hit marked down the scrollbar. |
-| Thread | [Thread search](https://www.assistant-ui.com/elements/thread-search) | `elements-thread-search` | `components/assistant-ui/elements/thread-search.tsx` | History you can actually get back into: pinned first, then grouped by when. |
-| Thread | [Launcher](https://www.assistant-ui.com/elements/launcher-bubble) | `elements-launcher-bubble` | `components/assistant-ui/elements/launcher-bubble.tsx` | The floating entry point, and the panel it opens into. |
-| Thread | [Settings](https://www.assistant-ui.com/elements/settings-panel) | `elements-settings-panel` | `components/assistant-ui/elements/settings-panel.tsx` | Model, system prompt, temperature, and what the assistant is allowed to do. |
-| Thread | [Onboarding](https://www.assistant-ui.com/elements/onboarding) | `elements-onboarding` | `components/assistant-ui/elements/onboarding.tsx` | First run: three moves that teach what this assistant is actually for. |
-| Thread | [Mobile composer](https://www.assistant-ui.com/elements/mobile-composer) | `elements-mobile-composer` | `components/assistant-ui/elements/mobile-composer.tsx` | The bottom sheet: keyboard-aware, quick actions above, thumb-sized targets. |
-| AUI connected | [Thread](https://www.assistant-ui.com/elements/thread) | `thread` | `components/assistant-ui/elements/thread.aui.tsx` | A complete chat container with messages, composer, auto-scroll, and accessibility built in. |
-| AUI connected | [Assistant modal](https://www.assistant-ui.com/elements/assistant-modal) | `assistant-modal` | `components/assistant-ui/elements/assistant-modal.aui.tsx` | A floating chat bubble for support widgets, help desks, and embedded assistants. |
-| AUI connected | [Assistant sidebar](https://www.assistant-ui.com/elements/assistant-sidebar) | `assistant-sidebar` | `components/assistant-ui/elements/assistant-sidebar.aui.tsx` | A resizable side panel for copilot experiences and contextual assistance. |
-| AUI connected | [Thread list](https://www.assistant-ui.com/elements/thread-list) | `thread-list` | `components/assistant-ui/elements/thread-list.aui.tsx` | Runtime-backed conversation switching with search, active selection, and thread actions. |
-| AUI connected | [Thread list sidebar](https://www.assistant-ui.com/elements/thread-list-sidebar) | `threadlist-sidebar` | `components/assistant-ui/elements/threadlist-sidebar.aui.tsx` | A complete sidebar shell that places the runtime thread list beside the active conversation. |
-| AUI connected | [Orb](https://www.assistant-ui.com/elements/orb) | `voice` | `components/assistant-ui/elements/voice.aui.tsx` | The realtime voice orb, with connection, mute, and speaking state controls. |
-| AUI connected | [Reasoning](https://www.assistant-ui.com/elements/reasoning) | `reasoning` | `components/assistant-ui/elements/reasoning.aui.tsx` | A collapsible renderer for assistant reasoning that follows the active message part. |
-| AUI connected | [Message timing](https://www.assistant-ui.com/elements/message-timing) | `message-timing` | `components/assistant-ui/elements/message-timing.aui.tsx` | Streaming statistics for the current message, including first token, total time, and speed. |
-| AUI connected | [Conversation map](https://www.assistant-ui.com/elements/conversation-map) | `conversation-map` | `components/assistant-ui/elements/conversation-map.aui.tsx` | A rail of the whole thread: one tick per turn, the turn being read marked and the ones on screen deepened, with a hover preview. |
-| AUI connected | [Context display](https://www.assistant-ui.com/elements/context-display) | `context-display` | `components/assistant-ui/elements/context-display.aui.tsx` | Model context usage as a ring, bar, or text value with a detailed hover view. |
-| AUI connected | [MCP config dialog](https://www.assistant-ui.com/elements/mcp-config) | `mcp-config` | `components/assistant-ui/elements/mcp-config.aui.tsx` | A dialog for connectors and custom MCP servers, including authentication and connection state. |
-| AUI connected | [Attachment](https://www.assistant-ui.com/elements/attachment) | `attachment` | `components/assistant-ui/elements/attachment.aui.tsx` | Runtime attachments for the composer and messages, with previews, progress, and removal. |
-| AUI connected | [Follow-up suggestions](https://www.assistant-ui.com/elements/follow-up-suggestions) | `follow-up-suggestions` | `components/assistant-ui/elements/follow-up-suggestions.aui.tsx` | Prompt chips populated from the runtime's generated follow-up suggestions. |
-| AUI connected | [Tool fallback](https://www.assistant-ui.com/elements/tool-fallback) | `tool-fallback` | `components/assistant-ui/elements/tool-fallback.aui.tsx` | The default runtime renderer for tool calls that do not have dedicated UI. |
-| AUI connected | [Tool group](https://www.assistant-ui.com/elements/tool-group) | `tool-group` | `components/assistant-ui/elements/tool-group.aui.tsx` | A collapsible runtime wrapper around consecutive tool calls in one assistant turn. |
-| AUI connected | [Quote](https://www.assistant-ui.com/elements/quote) | `quote` | `components/assistant-ui/elements/quote.aui.tsx` | Select message text, quote it from a floating toolbar, and carry it into the composer. |
-| AUI connected | [Sources](https://www.assistant-ui.com/elements/sources) | `sources` | `components/assistant-ui/elements/sources.aui.tsx` | Runtime URL sources with favicon, title, and an external link. |
-| AUI connected | [Image](https://www.assistant-ui.com/elements/image) | `image` | `components/assistant-ui/elements/image.tsx` | Image message parts with preview, loading states, actions, and a fullscreen view. |
-| AUI connected | [File](https://www.assistant-ui.com/elements/file) | `file` | `components/assistant-ui/elements/file.tsx` | File message parts with type-aware icons, filename, size, and download actions. |
-| AUI connected | [Model selector](https://www.assistant-ui.com/elements/model-selector) | `model-selector` | `components/assistant-ui/elements/model-selector.aui.tsx` | A searchable runtime model picker with grouped providers and reasoning effort controls. |
-| AUI connected | [Composer trigger popover](https://www.assistant-ui.com/elements/composer-trigger-popover) | `composer-trigger-popover` | `components/assistant-ui/elements/composer-trigger-popover.aui.tsx` | A character-triggered picker for mentions, slash commands, and nested composer actions. |
-| AUI connected | [Directive text](https://www.assistant-ui.com/elements/directive-text) | `directive-text` | `components/assistant-ui/elements/directive-text.aui.tsx` | A message renderer that turns mention directives into inline, runtime-aware chips. |
-| Renderers | [Markdown text](https://www.assistant-ui.com/elements/markdown-text) | `markdown-text` | `components/assistant-ui/elements/markdown-text.tsx` | Assistant markdown with headings, lists, links, tables, and code blocks. |
-| Renderers | [Syntax highlighter](https://www.assistant-ui.com/elements/syntax-highlighter) | `syntax-highlighter` | `components/assistant-ui/elements/syntax-highlighter.tsx` | Prism-based code highlighting for assistant markdown code blocks. |
-| Renderers | [Shiki highlighter](https://www.assistant-ui.com/elements/shiki-highlighter) | `shiki-highlighter` | `components/assistant-ui/elements/shiki-highlighter.aui.tsx` | Shiki code highlighting that defers tokenization until a message part settles. |
-| Renderers | [Mermaid diagram](https://www.assistant-ui.com/elements/mermaid-diagram) | `mermaid-diagram` | `components/assistant-ui/elements/mermaid-diagram.aui.tsx` | Mermaid diagrams rendered inside messages, including partial streaming input. |
-| Renderers | [Generative UI](https://www.assistant-ui.com/elements/generative-ui) | `generative-ui` | `components/assistant-ui/elements/generative-ui.tsx` | A styled component library for rendering structured generative UI output. |
-| Primitives | [Tooltip icon button](https://www.assistant-ui.com/elements/tooltip-icon-button) | `tooltip-icon-button` | `components/assistant-ui/elements/tooltip-icon-button.tsx` | An accessible icon button with a tooltip label and shared interaction states. |
-| Primitives | [Model logos](https://www.assistant-ui.com/elements/logos) | `logos` | `components/assistant-ui/elements/logos.tsx` | Inline SVG marks for OpenAI, Anthropic, and Google model providers. |
-| Primitives | [Heat graph](https://www.assistant-ui.com/elements/heat-graph) | `heat-graph` | `components/assistant-ui/elements/heat-graph.tsx` | An activity heat map with month labels, weekday labels, legend, and tooltip. |
+# Catalog
+
+Every item in the web registry, each listed once. Install one with `npx shadcn@latest add @assistant-ui/<item>`; the setup is in [SKILL.md](../SKILL.md#install). React Native and Vue have their own, smaller registries: see [react-native](../../react-native/SKILL.md) and [vue](../../vue/SKILL.md).
+
+Contents: [Runtime-connected](#runtime-connected), [Renderers and general components](#renderers-and-general-components), [Standalone](#standalone), [UI primitives](#ui-primitives), [App files](#app-files), [Support items](#support-items)
+
+**Which twin.** These names exist twice, once connected and once with an `elements-` prefix, usually with the same component name: `voice`, `voice-conversation`, `task-card`, `agent-status`, `reasoning`, `conversation-map`, `message-timing`, `context-display`, `thread-list`, `tool-group`, `shiki-highlighter`, `mermaid-diagram`, `sources`, `model-selector`, `directive-text`. Take the plain name when the data is in the thread, and the prefixed one when you hold the data.
+
+**Docs page.** `https://www.assistant-ui.com/elements/<slug>`, where the slug is the item name without `elements-`. Add `.mdx` for Markdown. Three exceptions: `voice` is at `orb`, `threadlist-sidebar` is at `thread-list-sidebar`, and the trajectory items are at `https://www.assistant-ui.com/ui/trajectory-ui`.
+
+## Runtime-connected
+
+Files are `components/assistant-ui/elements/<item>.aui.tsx`. Details are in [aui-elements.md](./aui-elements.md).
+
+| Item | Main exports | For |
+| --- | --- | --- |
+| `thread` | `Thread` | The complete chat |
+| `thread-list` | `ThreadList`, `ThreadListRoot`, `ThreadListItems`, `ThreadListArchived` | Conversation history with search, rename, archive and delete |
+| `threadlist-sidebar` | `ThreadListSidebar` | `ThreadList` in a shadcn sidebar |
+| `assistant-modal` | `AssistantModal` | Floating chat button and window |
+| `assistant-sidebar` | `AssistantSidebar` | Your page and a chat side by side, resizable |
+| `attachment` | `ComposerAddAttachment`, `ComposerAttachments`, `UserMessageAttachments` | Attachment button, previews and message tiles |
+| `follow-up-suggestions` | `ThreadFollowupSuggestions` | Suggestion chips after a reply |
+| `reasoning` | `Reasoning`, `ReasoningRoot`, `ReasoningTrigger`, `ReasoningContent`, `ReasoningText` | Collapsible reasoning |
+| `tool-fallback` | `ToolFallback` | Default tool call UI with approvals and questions |
+| `tool-group` | `ToolGroupRoot`, `ToolGroupTrigger`, `ToolGroupContent` | Collapsible wrapper for consecutive tool calls |
+| `task-card` | `TaskCard`, `TaskGroup` | Subagent calls with nested transcripts |
+| `agent-status` | `AgentStatus`, `TaskTray` | Pill and list of the thread's tasks |
+| `sources` | `Sources`, `SourceIcon` | One link or document badge per source part |
+| `quote` | `QuoteBlock`, `SelectionToolbar`, `ComposerQuotePreview` | Quote selected text into the composer |
+| `message-timing` | `MessageTiming` | Time to first token, total and speed per reply |
+| `context-display` | `ContextDisplay` | Token use against the context window |
+| `model-selector` | `ModelSelector` | Model and effort picker that sends the choice |
+| `composer-trigger-popover` | `ComposerTriggerPopover` | Menu for `@` mentions and `/` commands |
+| `directive-text` | `DirectiveText` | Mentions drawn as chips in messages |
+| `conversation-map` | `ConversationMapAui` | Rail with one tick per turn |
+| `voice` | `VoiceOrb`, `VoiceControl` | Voice session orb and controls |
+| `voice-conversation` | `VoiceConversation` | Call screen for a voice session |
+| `mcp-config` | `McpConfigDialog` | Dialog to connect MCP servers |
+
+## Renderers and general components
+
+| Item | File in `components/assistant-ui/` | Main exports | For |
+| --- | --- | --- | --- |
+| `markdown-text` | `elements/markdown-text.tsx` | `MarkdownText` | Markdown in assistant messages |
+| `shiki-highlighter` | `elements/shiki-highlighter.aui.tsx` | `SyntaxHighlighter` | Shiki code blocks for `MarkdownText` |
+| `syntax-highlighter` | `elements/syntax-highlighter.tsx` | `SyntaxHighlighter` | Prism code blocks for `MarkdownText` |
+| `mermaid-diagram` | `elements/mermaid-diagram.aui.tsx` | `MermaidDiagram` | Mermaid fences for `MarkdownText` |
+| `image` | `elements/image.tsx` | `Image` | Image parts with preview and zoom |
+| `file` | `elements/file.tsx` | `File` | File parts with download, audio and video |
+| `generative-ui` | `elements/generative-ui.tsx` | `styledGenerativeUILibrary` | Styled library for UI that a model composes |
+| `heat-graph` | `elements/heat-graph.tsx` | `HeatGraph` | Activity per day over the last year |
+| `logos` | `elements/logos.tsx` | `ClaudeLogo`, `OpenAILogo`, `GeminiLogo` | Provider logos as SVG |
+| `tooltip-icon-button` | `elements/tooltip-icon-button.tsx` | `TooltipIconButton` | Icon button with a tooltip label |
+| `trajectory-ui-transcript` | `trajectory-ui/transcript.tsx` | `TrajectoryTranscript` | Transcript of a coding agent run |
+| `trajectory-ui-core` | `trajectory-ui/trajectory.ts` | `parseTrajectory`, `readAtif` | The trajectory types and parser alone |
+
+`markdown-text` and the highlighters are covered in [markdown](../../markdown/SKILL.md), `generative-ui` in [generative-ui](../../generative-ui/SKILL.md), and `heat-graph` and the trajectory items in [utilities](./utilities.md).
+
+## Standalone
+
+Files are `components/assistant-ui/elements/<name>.tsx`, with the name as in the item without `elements-`. Props and usage are in the file linked under each heading.
+
+### Messages and reasoning
+
+Usage: [standalone-messages.md](./standalone-messages.md)
+
+| Item | Main exports | For |
+| --- | --- | --- |
+| `elements-loading-state` | `GenerationLoader` | Pixel loader before the first token |
+| `elements-thinking-indicator` | `ThinkingIndicator` | Status line with elapsed time |
+| `elements-typing-indicator` | `TypingIndicator` | Three dots |
+| `elements-reasoning` | `ReasoningRoot` and 4 parts | Collapsible reasoning text |
+| `elements-reasoning-panel` | `ReasoningPanel` | Reasoning as titled steps |
+| `elements-reasoning-effort` | `ReasoningEffort` | Effort levels with budget used |
+| `elements-streaming-text` | `StreamingText` | Words that appear one by one |
+| `elements-message-pair` | `MessagePair` | A question and its streaming answer |
+| `elements-message-attachment` | `MessageAttachments` | Attachments on a sent message |
+| `elements-day-separator` | `DaySeparator` | A transcript with day headers and times |
+| `elements-speaker-identity` | `SpeakerIdentity` | A transcript with several agents |
+| `elements-confidence-marker` | `ConfidenceMarker` | Claims underlined by how well they are supported |
+| `elements-message-timing` | `MessageTiming` | A row of labeled timing values |
+| `elements-directive-text` | `createDirectiveText` | Mentions as chips, with your own formatter |
+| `elements-message-actions` | `MessageActions` | Copy, rate, regenerate, more |
+| `elements-message-branches` | `MessageBranches` | Step through alternative answers |
+| `elements-regenerate-menu` | `RegenerateMenu` | Regenerate with another model |
+| `elements-edit-message` | `EditMessage` | Edit a sent message in place |
+| `elements-suggestions` | `Suggestions` | Prompt pills or list |
+| `elements-quote-reply` | `QuoteReply` | A fixed selection with a quote toolbar |
+| `elements-feedback-dialog` | `FeedbackDialog` | Ask why after a thumbs down |
+| `elements-message-queue` | `MessageQueue` | Messages waiting for the current run |
+| `elements-error-state` | `ErrorState` | Failure notice with retry |
+| `elements-stopped-run` | `StoppedRun` | Partial answer with continue |
+| `elements-guardrail-notice` | `GuardrailNotice` | Refusal with alternatives |
+
+### Tools and code
+
+Usage: [standalone-tools.md](./standalone-tools.md)
+
+| Item | Main exports | For |
+| --- | --- | --- |
+| `elements-tool-call` | `ToolCall` | One call with request and result |
+| `elements-tool-group` | `ToolGroup` | Parallel calls in one row |
+| `elements-tool-timeline` | `ToolTimeline` | A session as verbs, targets and file stats |
+| `elements-run-activity` | `RunActivity` | Commentary and tools above a final answer |
+| `elements-tool-error` | `ToolError` | A failed call with retry and skip |
+| `elements-computer-use` | `ComputerUse` | The screen an agent controls |
+| `elements-terminal-block` | `TerminalBlock` | Command output with exit code |
+| `elements-code-diff` | `CodeDiff` | A small diff from parsed lines |
+| `elements-reviewable-diff` | `ReviewableDiff` | Accept or discard each hunk |
+| `elements-file-tree` | `FileTree` | Changed files with line counts |
+| `elements-code-runner` | `CodeRunner` | A snippet with a run button and output |
+| `elements-shiki-highlighter` | `SyntaxHighlighter` | A Shiki code block |
+| `elements-permission-grant` | `PermissionGrant` | Grant a capability for a session or always |
+| `elements-elicitation-form` | `ElicitationForm` | Fields an MCP server asks for |
+| `elements-mcp-server-panel` | `McpServerPanel` | Connected servers and their tools |
+
+### Knowledge and media
+
+Usage: [standalone-knowledge.md](./standalone-knowledge.md)
+
+| Item | Main exports | For |
+| --- | --- | --- |
+| `elements-web-search` | `WebSearch` | A query and its results |
+| `elements-sources` | `Sources` | A collapsible list of sources |
+| `elements-inline-citation` | `InlineCitation`, `Citation` | Numbered citation with a preview |
+| `elements-link-preview` | `LinkPreview` | A URL as a card |
+| `elements-retrieval-chunks` | `RetrievalChunks` | Retrieved passages with scores |
+| `elements-document-reference` | `DocumentReference` | Quotes from a document by page |
+| `elements-memory-chips` | `MemoryChips` | Remembered facts the user can remove |
+| `elements-research-report` | `ResearchReport` | An outline that fills in |
+| `elements-image-generation` | `ImageGeneration` | Placeholder while an image is made |
+| `elements-image-gallery` | `ImageGallery` | Image grid with a lightbox |
+| `elements-geo-map` | `GeoMap` | Places and routes on a tiled map |
+| `elements-map-answer` | `MapAnswer` | Pins on a stylized sketch |
+
+### Structured output
+
+Usage: [standalone-output.md](./standalone-output.md)
+
+| Item | Main exports | For |
+| --- | --- | --- |
+| `elements-data-table` | `DataTable` | Typed columns, sorting, narrow layout |
+| `elements-chart` | `Chart` | One area, line or bar series |
+| `elements-number-ticker` | `NumberTicker` | A number that rolls to its value |
+| `elements-activity-graph` | `ActivityGraph` | Activity per day with a title |
+| `elements-media-player` | `AudioPlayer`, `VideoPlayer` | Audio and video |
+| `elements-artifact-card` | `ArtifactCard` | A generated document as a card |
+| `elements-web-preview` | `WebPreview` | Browser frame around your iframe |
+| `elements-diagram` | `Diagram` | Zoom frame around a graphic |
+| `elements-mermaid-diagram` | `MermaidDiagram`, `MermaidZoom` | A Mermaid diagram from code |
+| `elements-flow-graph` | `FlowGraph` | Nodes and edges on a grid you lay out |
+| `elements-math-block` | `MathBlock`, `Frac`, `Sup`, `Sub` | Math steps written in JSX |
+| `elements-spec-sheet` | `SpecSheet` | Labeled values of one object |
+| `elements-comparison-card` | `ComparisonCard` | Options side by side with a pick |
+| `elements-timeline` | `Timeline` | Past, current and future events |
+| `elements-job-progress` | `JobProgress` | Weighted stages of a long job |
+| `elements-score-breakdown` | `ScoreBreakdown` | A score by criterion |
+
+### Agents
+
+Usage: [standalone-agents.md](./standalone-agents.md)
+
+| Item | Main exports | For |
+| --- | --- | --- |
+| `elements-agent-plan` | `AgentPlan` | A fixed plan worked through in order |
+| `elements-todo-list` | `TodoList` | A list that changes during the run |
+| `elements-subagent-list` | `SubagentList` | Parallel workers with progress |
+| `elements-task-card` | `TaskCard` | One delegated task |
+| `elements-agent-status` | `AgentStatus` | A status pill |
+| `elements-approval-card` | `ApprovalCard` | Approve or deny an action |
+| `elements-option-list` | `OptionList` | Pick one or several answers |
+| `elements-question-flow` | `QuestionFlow` | Several questions, one at a time |
+| `elements-recommendation-card` | `RecommendationCard` | A proposal to accept |
+| `elements-agent-card` | `AgentCard` | An agent's profile and endpoint |
+| `elements-agent-handoff` | `AgentHandoff` | Control passing between agents |
+| `elements-background-inbox` | `BackgroundInbox` | Runs elsewhere and their results |
+| `elements-checkpoint-history` | `CheckpointHistory` | Points to restore |
+| `elements-schedule-card` | `ScheduleCard` | A recurring run |
+| `elements-trace-waterfall` | `TraceWaterfall` | Spans of a run on a time axis |
+| `elements-cost-meter` | `CostMeter` | Cost by model |
+| `elements-quota-banner` | `QuotaBanner` | Remaining quota |
+
+### Composer, voice and app
+
+Usage: [standalone-thread.md](./standalone-thread.md)
+
+| Item | Main exports | For |
+| --- | --- | --- |
+| `elements-composer` | `Composer` and 17 parts | Parts for an input with menus and attachments |
+| `elements-mobile-composer` | `MobileComposer` | Input with quick actions for phones |
+| `elements-draft-restore` | `DraftRestore` | Offer an unsent draft |
+| `elements-prompt-library` | `PromptLibrary` | Saved prompts with search |
+| `elements-model-selector` | `ModelSelectorRoot` and 11 parts | Model dropdown without a runtime |
+| `elements-model-picker` | `ModelPicker` | Model list grouped by family |
+| `elements-context-display` | `ContextDisplayRing`, `ContextDisplayBar`, `ContextDisplayText` | Token use as ring, bar or text |
+| `elements-context-breakdown` | `ContextBreakdown` | What fills the context window |
+| `elements-voice` | `VoiceOrb` | The voice orb |
+| `elements-voice-conversation` | `VoiceConversation` | A call screen |
+| `elements-read-aloud` | `ReadAloud` | Playback controls with word highlight |
+| `elements-chat-panel` | `ChatPanel` and 5 parts | A picture of a chat |
+| `elements-empty-state` | `EmptyState` and 4 parts | A greeting screen |
+| `elements-scroll-anchor` | `ScrollAnchor` | A scripted scrolling demo |
+| `elements-canvas-split` | `CanvasSplit` and 6 parts | Chat beside a document |
+| `elements-connection-state` | `ConnectionState` | Dropped and resumed connection |
+| `elements-shared-conversation` | `SharedConversation` | A read-only transcript |
+| `elements-thread-list` | `ThreadList` | A list of conversations |
+| `elements-thread-search` | `ThreadSearch` | Search conversations |
+| `elements-conversation-search` | `ConversationSearch` | Search inside one conversation |
+| `elements-conversation-map` | `ConversationMap` | Rail with one tick per turn |
+| `elements-launcher-bubble` | `LauncherBubble` | Floating button with starter prompts |
+| `elements-command-palette` | `CommandPalette` | Searchable commands |
+| `elements-settings-panel` | `SettingsPanel` | Model, prompt, temperature, toggles |
+| `elements-onboarding` | `Onboarding` | First run tour |
+
+## UI primitives
+
+Files are `components/ui/<item>.tsx`.
+
+| Item | Main export | For |
+| --- | --- | --- |
+| `diff-viewer` | `DiffViewer` | Patch strings or two file versions, unified or split |
+| `dot-matrix` | `DotMatrix` | 5 by 5 status indicator |
+| `number-roll` | `NumberRoll` | Inline number that rolls |
+| `select` | `Select` | Select |
+| `tabs` | `Tabs` | Tabs |
+| `accordion` | `Accordion` | Accordion |
+| `badge` | `Badge` | Badge |
+| `direction` | `DirectionProvider` | Right-to-left provider |
+
+## App files
+
+These write into `app/`. Do not install them over a route or page you already have.
+
+| Item | Writes |
+| --- | --- |
+| `ai-sdk-backend` | `app/api/chat/route.ts` for the AI SDK |
+| `ai-sdk-backend-resumable` | The same route with resumable streams |
+| `chat/b/ai-sdk-quick-start/json` | `app/assistant.tsx`, `thread` and the route. The CLI's `init` installs it |
+| `eve-chat` | `app/page.tsx` for an Eve agent, installed with the Eve CLI |
+| `eve-ask-question` | Eve's `ask_question` tool outside the tool group |
+
+## Support items
+
+The items above install most of these when they need them. You rarely add one yourself.
+
+| Item | Contains |
+| --- | --- |
+| `utils` | `cn` in `lib/utils.ts`. Install it if `@/lib/utils` is missing |
+| `elements-surfaces` | Shared class strings, `ShimmerLabel` and the shimmer import |
+| `elements-collapsible-root` | Collapsible for both flavors |
+| `elements-href` | `safeHref` and image origin checks |
+| `elements-range` | Clamping helpers |
+| `elements-duration` | `formatDuration` |
+| `elements-tokens` | `formatTokenCount` |
+| `elements-task` | Task state, label and elapsed time |
+| `elements-receipt-focus` | Keeps focus when an answered control becomes a receipt |
+| `elements-portal-container` | `PortalContainerContext`, the container for popups inside a shadow root |
+| `elements-modal-size` | Resizing for `assistant-modal` |
+| `elements-model-selection` | State for the model selectors |
+| `elements-context-display-state` | State for the context display |
+| `elements-context-usage` | Colors and segments for the context display |
+| `elements-attachment-state` | State for `attachment` |
+| `elements-mcp-config-state` | State for `mcp-config` |
+| `elements-generative-markdown` | Markdown inside `generative-ui` |
+| `generative-ui-style` | CSS for `generative-ui` |
+| `shimmer-style` | An `animate-shimmer` class that no element uses. Prefer `tw-shimmer` |
+| `use-copy-to-clipboard` | Hook in `hooks/` |
+| `use-attachment-src` | Hook in `hooks/` |

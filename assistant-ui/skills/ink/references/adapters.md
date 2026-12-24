@@ -1,70 +1,170 @@
-# Terminal adapters
+# Adapters for a terminal app
 
-Adapters change storage and runtime behavior while preserving the same terminal primitives. Start with `useLocalRuntime` for a single in memory thread, then add the smallest persistence layer that meets the product requirement.
+Contents: [Threads on disk](#threads-on-disk) | [Reopen a thread](#reopen-a-thread) | [Attachments](#attachments) | [Clipboard](#clipboard)
 
-## Local file storage
+## Threads on disk
 
-`createFileStorageAdapter` returns a `RemoteThreadListAdapter` that writes each thread and its messages as JSON files. Pass it to `useRemoteThreadListRuntime` and keep a local runtime per selected thread.
+Without an adapter, threads disappear when the process ends. `createFileStorageAdapter` stores the thread list and the messages as JSON files. It works around any runtime, here the AI SDK one:
 
-```tsx
+```tsx title="src/app.tsx"
 import { homedir } from "node:os";
 import { join } from "node:path";
 import {
+  AssistantRuntimeProvider,
   createFileStorageAdapter,
-  useLocalRuntime,
+  createSimpleTitleAdapter,
   useRemoteThreadListRuntime,
 } from "@assistant-ui/react-ink";
+import { useChatRuntime } from "@assistant-ui/ai-sdk";
+import {
+  DirectChatTransport,
+  lastAssistantMessageIsCompleteWithApprovalResponses,
+} from "ai";
+import { agent } from "./agent.js";
+import { Thread } from "./thread.js";
 
-const threadListAdapter = createFileStorageAdapter({
-  dir: join(homedir(), ".my-terminal-app", "threads"),
+const threads = createFileStorageAdapter({
+  dir: join(homedir(), ".my-agent", "threads"),
+  titleGenerator: createSimpleTitleAdapter(),
 });
+const transport = new DirectChatTransport({ agent });
 
-export function useAppRuntime() {
-  return useRemoteThreadListRuntime({
-    runtimeHook: () => useLocalRuntime(chatAdapter),
-    adapter: threadListAdapter,
+export function App({ threadId }: { threadId?: string | undefined }) {
+  const runtime = useRemoteThreadListRuntime({
+    adapter: threads,
+    runtimeHook: () =>
+      useChatRuntime({
+        transport,
+        sendAutomaticallyWhen:
+          lastAssistantMessageIsCompleteWithApprovalResponses,
+      }),
+    ...(threadId !== undefined && { threadId }),
   });
+
+  return (
+    <AssistantRuntimeProvider runtime={runtime}>
+      <Thread />
+    </AssistantRuntimeProvider>
+  );
 }
 ```
 
-`dir` is created on first write. `prefix` separates applications that share the directory. `titleGenerator` may receive `createSimpleTitleAdapter()`, which derives a title from the first user message and truncates it to 50 characters. Writes use a temporary file plus rename, so one process crash does not leave partial JSON.
+| Option | Meaning |
+| --- | --- |
+| `dir` | Created on the first write |
+| `prefix` | Part of the stored keys, `@assistant-ui:` by default. Set it when two apps share a directory. |
+| `titleGenerator` | An object with `generateTitle(messages)`. `createSimpleTitleAdapter()` takes the first user message, cut to 50 characters. Without one, threads have no title. |
 
-This adapter targets one user and one CLI process. Its thread list read modify write cycle is not lock safe across two processes. Use a backend owned `RemoteThreadListAdapter` when concurrent processes must preserve every metadata update.
+- Create the adapter once, outside of the component. Replacing it loads the list again.
+- One process per directory. Two running at the same time can lose or bring back threads. For several windows, use one directory per project or a backend.
+- The files are plain text. Do not let the model print secrets into a thread, or protect the directory.
+
+For your own backend, implement `RemoteThreadListAdapter`, see [custom-backend](./custom-backend.md#threads-on-a-server).
+
+## Reopen a thread
+
+A new process starts with an empty thread, even when the disk has others. Pass `threadId` to open one, for example from a flag:
+
+```tsx title="src/index.tsx"
+import { parseArgs } from "node:util";
+import { render } from "ink";
+import { App } from "./app.js";
+
+const { values } = parseArgs({ options: { resume: { type: "string" } } });
+
+render(<App threadId={values.resume} />);
+```
+
+To let the user pick instead, show the thread list from [primitives](./primitives.md#thread-list). The id that `--resume` takes is `s.threadListItem.remoteId` of the current thread, so print it somewhere, such as on exit.
 
 ## Attachments
 
-`SimpleTextAttachmentAdapter` serializes text attachments to model content as named attachment tags. `SimpleImageAttachmentAdapter` serializes images as base64 data URLs. `CompositeAttachmentAdapter` tries a sequence of adapters, which is the normal setup when both forms are accepted.
+There is no file picker and no drop target. `ComposerPrimitive.AddAttachment` is only a focusable label without an action. Read the file yourself and hand it to the composer:
 
-```tsx
+```tsx title="src/use-attach.ts"
+import { readFile } from "node:fs/promises";
+import { basename, extname } from "node:path";
+import { useAui } from "@assistant-ui/react-ink";
+
+const TYPES: Record<string, string> = {
+  ".png": "image/png",
+  ".jpg": "image/jpeg",
+  ".md": "text/markdown",
+  ".json": "application/json",
+};
+
+export function useAttach() {
+  const aui = useAui();
+  return async (path: string) => {
+    const type = TYPES[extname(path).toLowerCase()] ?? "text/plain";
+    const file = new File([await readFile(path)], basename(path), { type });
+    await aui.composer.addAttachment(file);
+  };
+}
+```
+
+Call it from a slash command such as `/attach path`, see [primitives](./primitives.md#slash-commands). The runtime needs an attachment adapter:
+
+```ts title="src/attachments.ts"
 import {
   CompositeAttachmentAdapter,
   SimpleImageAttachmentAdapter,
   SimpleTextAttachmentAdapter,
-  useLocalRuntime,
 } from "@assistant-ui/react-ink";
 
-const runtime = useLocalRuntime(chatAdapter, {
-  adapters: {
-    attachments: new CompositeAttachmentAdapter([
-      new SimpleTextAttachmentAdapter(),
-      new SimpleImageAttachmentAdapter(),
-    ]),
-  },
-});
+export const attachments = new CompositeAttachmentAdapter([
+  new SimpleImageAttachmentAdapter(),
+  new SimpleTextAttachmentAdapter(),
+]);
 ```
 
-Render attachment state with `ComposerPrimitive.Attachments`, `MessagePrimitive.Attachments`, and `AttachmentPrimitive`. The adapter decides what reaches the model. The primitive decides what the terminal displays.
+Pass it as `adapters: { attachments }` to `useLocalRuntime` or `useDataStreamRuntime`. Images are then sent as data URLs, and text files as text inside an `<attachment name="...">` tag. `useChatRuntime` needs no adapter: it sends every file as a `file` part with a data URL.
 
-## Titles and custom adapters
+Show what is attached above the input:
 
-`TitleGenerationAdapter` has `generateTitle(messages)` and is used by file storage. `createSimpleTitleAdapter` is the built in implementation. A backend owned `RemoteThreadListAdapter` instead implements `generateTitle(remoteId, unstable_messages)` and returns an assistant stream.
+```tsx
+import {
+  AttachmentPrimitive,
+  ComposerPrimitive,
+} from "@assistant-ui/react-ink";
 
-The `useLocalRuntime` adapter options also accept `history`, `feedback`, `suggestion`, `speech`, `dictation`, and cloud adapters. These contracts are shared with other assistant-ui renderers. Add an adapter only when its runtime feature is actually enabled.
+const renderAttachment = () => (
+  <AttachmentPrimitive.Root gap={1}>
+    <AttachmentPrimitive.Thumb color="cyan" />
+    <AttachmentPrimitive.Name />
+    <AttachmentPrimitive.Status />
+  </AttachmentPrimitive.Root>
+);
 
-## Select the persistence boundary
+export function ComposerAttachments() {
+  return (
+    <ComposerPrimitive.Attachments>
+      {renderAttachment}
+    </ComposerPrimitive.Attachments>
+  );
+}
+```
 
-- `useLocalRuntime(chatAdapter)`: inference through your endpoint, threads and messages disappear on exit.
-- `createFileStorageAdapter`: inference through your endpoint, local threads and messages survive exit, one process only.
-- `RemoteThreadListAdapter`: backend owns thread metadata and can coordinate sessions or users. Add a history adapter when backend message history is also required.
+Until the message is sent, `Status` reads `? pending`. That is the normal state of a ready attachment.
 
-See [custom backend](./custom-backend.md) for the remote adapter method contract.
+## Clipboard
+
+`ActionBarPrimitive.Copy` is disabled until you pass a function that writes to the system clipboard:
+
+```tsx
+import { ActionBarPrimitive } from "@assistant-ui/react-ink";
+import clipboard from "clipboardy";
+import { Text } from "ink";
+
+export function CopyMessage() {
+  return (
+    <ActionBarPrimitive.Copy copyToClipboard={(text) => clipboard.write(text)}>
+      {({ isCopied, isFocused }) => (
+        <Text inverse={isFocused}>{isCopied ? "[Copied]" : "[Copy]"}</Text>
+      )}
+    </ActionBarPrimitive.Copy>
+  );
+}
+```
+
+Over SSH this writes to the clipboard of the remote machine.

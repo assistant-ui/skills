@@ -1,146 +1,343 @@
-# React Native primitives
+# Native primitives
 
-`@assistant-ui/react-native` primitives accept the corresponding React Native props and read state from the closest `AssistantRuntimeProvider` and primitive scope. The namespace export is the public API. Use `AuiIf` instead of the deprecated `ThreadPrimitive.Empty`, `ThreadPrimitive.If`, `MessagePrimitive.If`, and `ComposerPrimitive.If`.
+Primitives are unstyled wrappers around React Native components that read and drive the runtime. Use them when the kit's look does not fit, or for a part the kit does not have. They need no Uniwind.
 
 ## Contents
 
-- [Thread](#thread) | [Composer](#composer) | [Message](#message) | [Attachments and queue](#attachments-and-queue) | [Message controls](#message-controls) | [Thread lists and suggestions](#thread-lists-and-suggestions) | [Chain of thought and errors](#chain-of-thought-and-errors)
+- [A complete screen](#a-complete-screen)
+- [Lists](#lists)
+- [Message parts](#message-parts)
+- [Composer](#composer)
+- [Actions and branches](#actions-and-branches)
+- [Thread list](#thread-list)
+- [Conventions](#conventions)
+- [Web parts without a native counterpart](#web-parts-without-a-native-counterpart)
 
-```tsx
+## A complete screen
+
+Render this under `AssistantRuntimeProvider`.
+
+```tsx title="components/chat.tsx"
 import {
-  ActionBarPrimitive,
-  AttachmentPrimitive,
   AuiIf,
-  BranchPickerPrimitive,
-  ChainOfThoughtPrimitive,
   ComposerPrimitive,
   ErrorPrimitive,
   MessagePrimitive,
-  QueueItemPrimitive,
-  SuggestionPrimitive,
-  ThreadListItemPrimitive,
-  ThreadListPrimitive,
   ThreadPrimitive,
+  useAuiState,
 } from "@assistant-ui/react-native";
+import {
+  KeyboardAvoidingView,
+  Platform,
+  StyleSheet,
+  Text,
+  View,
+} from "react-native";
+
+export function Chat() {
+  return (
+    <ThreadPrimitive.Root style={styles.fill}>
+      <KeyboardAvoidingView
+        style={styles.fill}
+        behavior={Platform.OS === "ios" ? "padding" : undefined}
+      >
+        <AuiIf condition={(s) => s.thread.isEmpty}>
+          <Text style={styles.empty}>Send a message to begin.</Text>
+        </AuiIf>
+        <ThreadPrimitive.MessagesFlatList
+          style={styles.fill}
+          contentContainerStyle={styles.list}
+          keyboardShouldPersistTaps="handled"
+        >
+          {() => <Message />}
+        </ThreadPrimitive.MessagesFlatList>
+        <Composer />
+      </KeyboardAvoidingView>
+    </ThreadPrimitive.Root>
+  );
+}
+
+function Message() {
+  const isUser = useAuiState((s) => s.message.role === "user");
+  return (
+    <MessagePrimitive.Root style={isUser ? styles.user : styles.assistant}>
+      <MessagePrimitive.Parts>
+        {({ part }) => {
+          switch (part.type) {
+            case "text":
+              return <Text style={styles.text}>{part.text}</Text>;
+            case "tool-call":
+              return part.toolUI ?? <Text>Used {part.toolName}</Text>;
+            default:
+              return null;
+          }
+        }}
+      </MessagePrimitive.Parts>
+      <ErrorPrimitive.Root>
+        <ErrorPrimitive.Message style={styles.error} />
+      </ErrorPrimitive.Root>
+    </MessagePrimitive.Root>
+  );
+}
+
+function Composer() {
+  return (
+    <ComposerPrimitive.Root style={styles.composer}>
+      <ComposerPrimitive.Input
+        style={styles.input}
+        placeholder="Message"
+        accessibilityLabel="Message input"
+        multiline
+      />
+      <AuiIf condition={(s) => !s.composer.canCancel}>
+        <ComposerPrimitive.Send style={styles.button}>
+          <Text>Send</Text>
+        </ComposerPrimitive.Send>
+      </AuiIf>
+      <AuiIf condition={(s) => s.composer.canCancel}>
+        <ComposerPrimitive.Cancel style={styles.button}>
+          <Text>Stop</Text>
+        </ComposerPrimitive.Cancel>
+      </AuiIf>
+    </ComposerPrimitive.Root>
+  );
+}
+
+const styles = StyleSheet.create({
+  fill: { flex: 1 },
+  empty: { padding: 24, textAlign: "center" },
+  list: { gap: 12, padding: 16 },
+  user: {
+    alignSelf: "flex-end",
+    maxWidth: "85%",
+    borderRadius: 16,
+    padding: 12,
+    backgroundColor: "#e4e4e7",
+  },
+  assistant: { alignSelf: "stretch" },
+  text: { fontSize: 16, lineHeight: 24 },
+  error: { color: "#dc2626" },
+  composer: {
+    flexDirection: "row",
+    alignItems: "flex-end",
+    gap: 8,
+    padding: 12,
+  },
+  input: {
+    flex: 1,
+    maxHeight: 160,
+    borderWidth: 1,
+    borderRadius: 20,
+    padding: 12,
+  },
+  button: { minHeight: 48, justifyContent: "center", paddingHorizontal: 12 },
+});
 ```
 
-## Thread
+Below a navigation header, add the header's height as `keyboardVerticalOffset`, or the keyboard covers the composer.
 
-- `ThreadPrimitive.Root` is the thread `View` container.
-- `ThreadPrimitive.MessagesFlatList` is the current `FlatList` viewport. Its child receives `{ message }`; `autoScroll`, `scrollToBottomOnRunStart`, `scrollToBottomOnInitialize`, and `scrollToBottomOnThreadSwitch` default to `true`.
-- `ThreadPrimitive.Messages` is the deprecated compatibility viewport. It delegates to `MessagesFlatList`, but all of its auto-scroll options default to `false`.
-- `ThreadPrimitive.MessageByIndex` renders a message and scopes descendants to it. Pass `index` and either `components` or role-specific components.
-- `ThreadPrimitive.Suggestion` is a `Pressable` for a supplied prompt; set `send` to send immediately and `clearComposer` to replace existing draft text.
-- `ThreadPrimitive.Suggestions` renders all suggestions through a `Suggestion` component.
-- `ThreadPrimitive.SuggestionByIndex` scopes and renders one suggestion with `index` and `components`.
-- `ThreadPrimitive.Empty` and `ThreadPrimitive.If` are deprecated conditional wrappers. Replace both with `AuiIf`.
+## Lists
 
-```tsx
-<ThreadPrimitive.Root style={{ flex: 1 }}>
-  <AuiIf condition={(s) => s.thread.isEmpty}>
-    <Text>Ask a question to start.</Text>
-  </AuiIf>
-  <ThreadPrimitive.MessagesFlatList autoScroll>
-    {() => <MessageRow />}
-  </ThreadPrimitive.MessagesFlatList>
-  <ThreadPrimitive.Suggestion prompt="Summarize this" send>
-    <Text>Summarize this</Text>
-  </ThreadPrimitive.Suggestion>
-</ThreadPrimitive.Root>
+| Part | Use it for |
+| --- | --- |
+| `ThreadPrimitive.MessagesFlatList` | The default. One row per message, each scoped to its message. |
+| `ThreadPrimitive.RowsFlatList` | Long agent runs, where one assistant message holds many parts. Rows are messages, parts or part groups, and turn ends, so only visible parts mount. Supports `inverted`. |
+
+Both take `FlatList` props except `data` and `renderItem`, forward a ref to the list, and follow new content while the reader is at the bottom. Four props switch that off separately, all `true` by default: `autoScroll`, `scrollToBottomOnRunStart`, `scrollToBottomOnInitialize`, `scrollToBottomOnThreadSwitch`. Do not set `inverted` on `MessagesFlatList`; its scrolling assumes the normal direction. `history` pages older messages in: see [custom-backend](./custom-backend.md#page-a-long-history).
+
+```tsx title="components/agent-rows.tsx"
+import {
+  MessagePrimitive,
+  ThreadPrimitive,
+  groupPartByType,
+} from "@assistant-ui/react-native";
+import { Text, View } from "react-native";
+
+const groupBy = groupPartByType({ reasoning: ["group-reasoning"] });
+
+export function AgentRows() {
+  return (
+    <ThreadPrimitive.RowsFlatList inverted groupBy={groupBy}>
+      {(info) => {
+        if (info.type === "message") return <MessagePrimitive.Content />;
+        if (info.type === "turn-end") return <View style={{ height: 24 }} />;
+        const { part, children } = info;
+        switch (part.type) {
+          case "group-reasoning":
+            return <View style={{ opacity: 0.6 }}>{children}</View>;
+          case "text":
+          case "reasoning":
+            return <Text>{part.text}</Text>;
+          case "tool-call":
+            return part.toolUI ?? <Text>{part.toolName}</Text>;
+          default:
+            return null;
+        }
+      }}
+    </ThreadPrimitive.RowsFlatList>
+  );
+}
 ```
+
+Keep `groupBy` at module scope. A new function on every render rebuilds every row.
+
+## Message parts
+
+| Part | Notes |
+| --- | --- |
+| `MessagePrimitive.Parts` | Render function per part, or a `components` map. In the function, `part.toolUI` and `part.dataRendererUI` are the registered renderers. |
+| `MessagePrimitive.GroupedParts` | Same, with adjacent parts grouped by `groupBy`. The kit's `Thread` uses it. |
+| `MessagePrimitive.Content` | Shortcut with `renderText`, `renderToolCall`, `renderImage`, `renderReasoning`, `renderSource`, `renderFile`, `renderData`. Text, images and registered tool and data UIs render without a prop; reasoning, sources and files render nothing until you pass one. |
+| `MessagePrimitive.Attachments` | Render function per attachment of a user message. |
+| `MessagePrimitive.Quote` | Render function with `{ text, messageId }`, when the message carries a quote. |
+| `MessagePartPrimitive.Text`, `.Image` | Read the part in scope, for your own part components. |
+| `ErrorPrimitive.Root`, `.Message` | Render nothing while the message has no error. |
+
+Text renders as a plain `Text`. For Markdown, install the kit's `markdown-text`, or pass a native Markdown component. An `Image` without dimensions has zero height on native; the default fills the width in a square box.
 
 ## Composer
 
-- `ComposerPrimitive.Root` is the composer `View`.
-- `ComposerPrimitive.Input` owns `TextInput` `value` and `onChangeText`. Do not supply either prop yourself.
-- `ComposerPrimitive.Send` sends and disables itself when the composer is empty.
-- `ComposerPrimitive.Cancel` cancels the active run and disables itself when none exists.
-- `ComposerPrimitive.AddAttachment` is the press target only. Open the platform picker yourself, then add the selected attachment through the runtime.
-- `ComposerPrimitive.Attachments` renders all draft attachments with `Image`, `Document`, `File`, or fallback `Attachment` components.
-- `ComposerPrimitive.AttachmentByIndex` scopes one draft attachment by `index`.
-- `ComposerPrimitive.Queue` renders queued drafts and scopes each child to a `QueueItemPrimitive`.
-- `ComposerPrimitive.Quote` gates its children on an active quote. `ComposerPrimitive.QuoteText` renders its text and `ComposerPrimitive.QuoteDismiss` clears it.
-- `ComposerPrimitive.EditInput`, `ComposerPrimitive.EditSend`, and `ComposerPrimitive.EditCancel` are the controls inside a message edit composer.
-- `ComposerPrimitive.If` is deprecated. Use `AuiIf` with composer state.
+| Part | Notes |
+| --- | --- |
+| `Root` | A `View`. |
+| `Input` | A `TextInput`. `value` and `onChangeText` are managed. Enter sends on web only, and `submitMode="none"` turns that off; on a device the send button submits. |
+| `Send`, `Cancel` | Disabled when they cannot act. An explicit `disabled` prop replaces that check, so do not pass `disabled={false}`. |
+| `Attachments` | Render function per pending attachment, with `AttachmentPrimitive.Root`, `Name`, `Thumb` and `Remove` inside. `Thumb` is a text label, not an image. |
+| `AddAttachment` | Opens nothing by itself: launch a picker in `onPress`. See [adapters](./adapters.md#images). |
+| `Quote`, `QuoteText`, `QuoteDismiss` | Shown while `s.composer.quote` is set. |
+| `Queue` | Render function per queued message, with `QueueItemPrimitive.Text`, `Steer` and `Remove`. |
 
-```tsx
-<ComposerPrimitive.Root style={{ flexDirection: "row" }}>
-  <ComposerPrimitive.Input multiline placeholder="Message..." style={{ flex: 1 }} />
-  <ComposerPrimitive.Send>
-    <Text>Send</Text>
-  </ComposerPrimitive.Send>
-  <ComposerPrimitive.Cancel>
-    <Text>Stop</Text>
-  </ComposerPrimitive.Cancel>
-</ComposerPrimitive.Root>
+Inside a message, the same composer parts bind to that message's edit composer. Show it when the message is being edited:
+
+```tsx title="components/user-message.tsx"
+import {
+  ActionBarPrimitive,
+  ComposerPrimitive,
+  MessagePrimitive,
+  useAuiState,
+} from "@assistant-ui/react-native";
+import { Text } from "react-native";
+
+export function UserMessage() {
+  const isEditing = useAuiState((s) => s.message.composer.isEditing);
+
+  if (isEditing) {
+    return (
+      <ComposerPrimitive.Root>
+        <ComposerPrimitive.Input multiline autoFocus />
+        <ComposerPrimitive.Cancel>
+          <Text>Cancel</Text>
+        </ComposerPrimitive.Cancel>
+        <ComposerPrimitive.Send>
+          <Text>Update</Text>
+        </ComposerPrimitive.Send>
+      </ComposerPrimitive.Root>
+    );
+  }
+
+  return (
+    <MessagePrimitive.Root>
+      <MessagePrimitive.Content />
+      <ActionBarPrimitive.Edit>
+        <Text>Edit</Text>
+      </ActionBarPrimitive.Edit>
+    </MessagePrimitive.Root>
+  );
+}
 ```
 
-## Message
+## Actions and branches
 
-- `MessagePrimitive.Root` is a message `View`.
-- `MessagePrimitive.Content` dispatches text, tool-call, image, reasoning, source, file, and data parts through render props. It uses native `Text` for text when `renderText` is omitted.
-- `MessagePrimitive.Parts` dispatches the same content through a `components` map. Toolkit tool and data renderers take precedence over fallback entries in this map.
-- `MessagePrimitive.PartByIndex` scopes and renders one part by `index`.
-- `MessagePrimitive.Attachments` renders user attachments and `MessagePrimitive.AttachmentByIndex` scopes one attachment by `index`.
-- `MessagePrimitive.If` is deprecated. Use `AuiIf` with message state instead.
+```tsx title="components/message-actions.tsx"
+import {
+  ActionBarPrimitive,
+  AuiIf,
+  BranchPickerPrimitive,
+} from "@assistant-ui/react-native";
+import * as Clipboard from "expo-clipboard";
+import { Text, View } from "react-native";
 
-The `MessagePrimitive.Parts` map supports `Text`, `Image`, `Reasoning`, `Source`, `File`, `Unstable_Audio`, `Empty`, `Quote`, `ChainOfThought`, `tools`, and `data`. Use `tools.by_name` for named tool renderers, `tools.Fallback` for unknown calls, `tools.Override` for all calls, and the equivalent `data.by_name` or `data.Fallback` entries for data parts.
+const copyToClipboard = async (text: string) => {
+  await Clipboard.setStringAsync(text);
+};
 
-```tsx
-<MessagePrimitive.Root>
-  <MessagePrimitive.Content
-    renderText={({ part }) => <Text>{part.text}</Text>}
-    renderToolCall={({ part }) => <Text>Running {part.toolName}</Text>}
-  />
-</MessagePrimitive.Root>
+export function MessageActions() {
+  return (
+    <View style={{ flexDirection: "row", gap: 12 }}>
+      <ActionBarPrimitive.Copy copyToClipboard={copyToClipboard}>
+        {({ isCopied }) => <Text>{isCopied ? "Copied" : "Copy"}</Text>}
+      </ActionBarPrimitive.Copy>
+      <ActionBarPrimitive.Reload>
+        <Text>Retry</Text>
+      </ActionBarPrimitive.Reload>
+      <AuiIf condition={(s) => s.message.branchCount > 1}>
+        <BranchPickerPrimitive.Previous accessibilityLabel="Previous version">
+          <Text>Back</Text>
+        </BranchPickerPrimitive.Previous>
+        <Text>
+          <BranchPickerPrimitive.Number /> / <BranchPickerPrimitive.Count />
+        </Text>
+        <BranchPickerPrimitive.Next accessibilityLabel="Next version">
+          <Text>Next</Text>
+        </BranchPickerPrimitive.Next>
+      </AuiIf>
+    </View>
+  );
+}
 ```
 
-## Attachments and queue
+`Copy` stays disabled without `copyToClipboard`. `Speak` and `StopSpeaking` need a speech adapter, `FeedbackPositive` and `FeedbackNegative` a feedback adapter: see [adapters](./adapters.md). Native has no `ActionBarPrimitive.Root`, so hide actions during a run with `AuiIf`.
 
-- `AttachmentPrimitive.Root` is the attachment `View`.
-- `AttachmentPrimitive.Name` displays the filename.
-- `AttachmentPrimitive.Thumb` displays the extension or attachment type. Children override the displayed text.
-- `AttachmentPrimitive.Remove` removes the attachment from the composer context.
-- `QueueItemPrimitive.Text` displays the queued text.
-- `QueueItemPrimitive.Remove` removes the queued item.
-- `QueueItemPrimitive.Steer` promotes the queued item to run next.
+## Thread list
 
-Render `AttachmentPrimitive` inside `ComposerPrimitive.Attachments` or `MessagePrimitive.Attachments`. Render `QueueItemPrimitive` only inside the child function of `ComposerPrimitive.Queue`.
+```tsx title="components/threads.tsx"
+import {
+  ThreadListItemPrimitive,
+  ThreadListPrimitive,
+} from "@assistant-ui/react-native";
+import { Text } from "react-native";
 
-## Message controls
-
-- `ActionBarPrimitive.Copy` copies the current message. Supply a platform `copyToClipboard` function and optionally use its `{ isCopied }` child state.
-- `ActionBarPrimitive.Edit` starts editing the message.
-- `ActionBarPrimitive.Reload` regenerates an assistant message.
-- `ActionBarPrimitive.FeedbackPositive` and `ActionBarPrimitive.FeedbackNegative` submit message feedback and expose `{ isSubmitted }` to function children.
-- `BranchPickerPrimitive.Previous` and `BranchPickerPrimitive.Next` move through branches.
-- `BranchPickerPrimitive.Number` and `BranchPickerPrimitive.Count` show the current branch and total count.
-
-```tsx
-<ActionBarPrimitive.Copy copyToClipboard={copyToClipboard}>
-  {({ isCopied }) => <Text>{isCopied ? "Copied" : "Copy"}</Text>}
-</ActionBarPrimitive.Copy>
+export function Threads() {
+  return (
+    <ThreadListPrimitive.Root style={{ flex: 1 }}>
+      <ThreadListPrimitive.New>
+        <Text>New chat</Text>
+      </ThreadListPrimitive.New>
+      <ThreadListPrimitive.Items
+        renderItem={() => (
+          <ThreadListItemPrimitive.Root style={{ flexDirection: "row" }}>
+            <ThreadListItemPrimitive.Trigger style={{ flex: 1 }}>
+              {({ isActive }) => (
+                <Text style={{ fontWeight: isActive ? "600" : "400" }}>
+                  <ThreadListItemPrimitive.Title fallback="New chat" />
+                </Text>
+              )}
+            </ThreadListItemPrimitive.Trigger>
+            <ThreadListItemPrimitive.Archive>
+              <Text>Archive</Text>
+            </ThreadListItemPrimitive.Archive>
+          </ThreadListItemPrimitive.Root>
+        )}
+      />
+    </ThreadListPrimitive.Root>
+  );
+}
 ```
 
-## Thread lists and suggestions
+`Items` is a `FlatList` over the regular threads and takes `renderItem`, not children. `Delete` and `Unarchive` work the same way. For archived threads, map `s.threads.archivedThreadIds` and wrap each row in `ThreadListItemByIndexProvider` with `archived`. There is no load-more part: call `aui.threads.loadMore()` in `onEndReached` while `s.threads.hasMore` is true.
 
-- `ThreadListPrimitive.Root` is the list `View`.
-- `ThreadListPrimitive.Items` is the runtime-managed `FlatList`; its `renderItem` receives `{ threadId, index }`.
-- `ThreadListPrimitive.New` creates a thread.
-- `ThreadListItemPrimitive.Root` is an item `View`.
-- `ThreadListItemPrimitive.Title` displays its title with optional fallback content.
-- `ThreadListItemPrimitive.Trigger` switches to the item thread.
-- `ThreadListItemPrimitive.Delete`, `ThreadListItemPrimitive.Archive`, and `ThreadListItemPrimitive.Unarchive` perform their named actions.
-- `SuggestionPrimitive.Title` and `SuggestionPrimitive.Description` render scoped suggestion values.
-- `SuggestionPrimitive.Trigger` activates a scoped suggestion. Its `send` and `clearComposer` behavior matches `ThreadPrimitive.Suggestion`.
+## Conventions
 
-`ThreadListItemPrimitive` needs a thread-list-item scope, normally provided by the child of `ThreadListPrimitive.Items`. `SuggestionPrimitive` needs a suggestion scope, normally provided by `ThreadPrimitive.Suggestions` or `SuggestionByIndexProvider`.
+- **Your own button.** Every pressable part accepts `asChild` and passes its press handler, disabled state and role to its single child, which must forward them to a pressable.
+- **Conditions.** Use `AuiIf` with a selector. `ThreadPrimitive.Messages`, `Empty`, `If` and the other `If` parts exist but are deprecated.
+- **Scopes.** Message, attachment, queue, suggestion and thread list item parts work only inside the list that scopes them. Outside it they throw.
+- **Suggestions.** `ThreadPrimitive.Suggestions` with a render function, then `SuggestionPrimitive.Trigger`, `Title` and `Description`. Add `send` to the trigger to submit at once.
 
-## Chain of thought and errors
+## Web parts without a native counterpart
 
-- `ChainOfThoughtPrimitive.Root` is the grouped reasoning and tool-call container.
-- `ChainOfThoughtPrimitive.AccordionTrigger` toggles its collapsed state.
-- `ChainOfThoughtPrimitive.Parts` renders scoped reasoning and tool-call parts through a child function.
-- `ErrorPrimitive.Root` and `ErrorPrimitive.Message` are source-exported native error primitives. The React Native documentation snapshot does not yet describe them.
+An agent porting a web example will look for these. They are not exported from the native package:
 
-Use `ChainOfThoughtPrimitive.Parts` only where a chain-of-thought scope has been established, such as a `MessagePrimitive.Parts` `ChainOfThought` renderer.
+- `ThreadPrimitive.Viewport`, `ViewportFooter`, `ScrollToBottom`, `LoadEarlier`. The lists above replace them.
+- `ComposerPrimitive.AttachmentDropzone`, `Dictate`, `DictationTranscript` and all trigger popover parts (mentions, slash commands).
+- `ActionBarPrimitive.Root`, `ExportMarkdown`; `BranchPickerPrimitive.Root`; `ThreadListPrimitive.LoadMore`.
+- `AssistantModalPrimitive`, `SelectionToolbarPrimitive`, `ActionBarMorePrimitive`, `ThreadListItemMorePrimitive`.

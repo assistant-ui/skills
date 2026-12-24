@@ -1,648 +1,382 @@
 # Runtime-connected elements
 
-Every element below reads the nearest `AssistantRuntimeProvider` (or an `AuiProvider` whose config supplies the scope it needs) instead of taking that state as props. Install with `npx assistant-ui@latest add <item>`; each lands in `components/assistant-ui/elements/` and, unless noted otherwise, imports from the `.aui` file. See [../SKILL.md](../SKILL.md) for the install flow and slot-override pattern, and [./catalog.md](./catalog.md) for the full element list.
-
-## Contents
+These files end in `.aui.tsx` (a few message renderers do not) and read the nearest `AssistantRuntimeProvider`. They need no data props. To change one, use a slot where it has one, otherwise edit your copy. State names below are what `useAuiState` selects, for example `useAuiState((s) => s.thread.isRunning)`.
 
 - [Thread](#thread)
-- [ThreadList](#threadlist)
-- [ThreadListSidebar](#threadlistsidebar)
-- [AssistantModal](#assistantmodal)
-- [AssistantSidebar](#assistantsidebar)
-- [ToolFallback](#toolfallback)
-- [ToolGroup](#toolgroup)
-- [Reasoning](#reasoning)
-- [Sources](#sources)
-- [Attachment](#attachment)
-- [Image](#image)
-- [File](#file)
-- [Quote](#quote)
-- [ModelSelector](#modelselector)
-- [Voice (orb)](#voice-orb)
-- [MessageTiming](#messagetiming)
-- [ContextDisplay](#contextdisplay)
-- [FollowUpSuggestions](#followupsuggestions)
-- [DirectiveText](#directivetext)
-- [ComposerTriggerPopover](#composertriggerpopover)
-- [McpConfig](#mcpconfig)
-- [ConversationMap](#conversationmap)
-- [MarkdownText](#markdowntext)
-- [ShikiHighlighter](#shikihighlighter)
-- [SyntaxHighlighter](#syntaxhighlighter)
-- [MermaidDiagram](#mermaiddiagram)
-- [GenerativeUI](#generativeui)
+- [Thread list](#thread-list)
+- [Modal and sidebar shells](#modal-and-sidebar-shells)
+- [Message parts](#message-parts)
+- [Composer parts](#composer-parts)
+- [Tasks and subagents](#tasks-and-subagents)
+- [Voice](#voice)
+- [Conversation map](#conversation-map)
+- [MCP connectors](#mcp-connectors)
 
 ## Thread
 
-```bash
-npx assistant-ui@latest add thread
-```
+`thread` installs `thread.aui.tsx` with everything it renders: markdown, reasoning, tool calls, attachments, images, files and follow-up suggestions.
 
-Import from `@/components/assistant-ui/elements/thread.aui`. `Thread` is the complete chat surface: welcome screen, history skeleton, message list, scroll to bottom pill, follow up suggestions, and composer, all wired to the nearest runtime. It takes `components` (a `ThreadComponents` slot map: `AssistantMessage`, `Welcome`, `ToolFallback`, `ToolGroup`, `ReasoningGroup`) and `autoFocus` (default `true`, focuses the composer on mount, run start, thread switch, and scroll to bottom). It composes `ThreadPrimitive`, `ComposerPrimitive`, `MessagePrimitive`, `ActionBarPrimitive`, `ActionBarMorePrimitive`, `BranchPickerPrimitive`, and `AuiIf`, and reads `s.thread.isRunning`, `s.thread.capabilities.dictation`, `s.composer.isEmpty`, `s.composer.dictation`, `s.message.role`, `s.message.composer.isEditing`, and `s.message.isCopied`. It needs nothing beyond a runtime provider higher up the tree; there is no standalone form, since the welcome, loading, and streaming states are all derived from live thread state.
+| Prop | Default | Meaning |
+| --- | --- | --- |
+| `components` | none | Slot overrides, listed below |
+| `autoFocus` | `true` | Focus the composer on mount, run start, thread switch and scroll to bottom. Pass `false` when the chat is one part of a page |
 
-```tsx
+### Slots
+
+| Slot | Receives | Replaces |
+| --- | --- | --- |
+| `Welcome` | nothing | The greeting of a new chat. Prompt suggestions sit under the composer and stay |
+| `AssistantMessage` | nothing | The whole assistant message, with its action bar, branch picker and error |
+| `Indicator` | nothing | The pulsing dot of a running message whose last part is not text or reasoning, for example before the first token or after a tool call |
+| `ToolFallback` | tool call props | Tool calls that have no registered UI |
+| `ToolGroup` | `group`, `children` | The collapsible row around consecutive tool calls |
+| `ReasoningGroup` | `group`, `children` | The panel around consecutive reasoning parts |
+| `TaskGroup` | `group` | Nothing by default. Once set, it renders tool calls that carry a nested conversation |
+| `ComposerExtra` | nothing | Nothing by default. Adds controls beside the attach button |
+
+`group` has `indices`, `counts` (`running`, `complete`, `incomplete`, `requiresAction`), `status` and optional `timing`. Its type is exported as `ThreadGroupPart`.
+
+```tsx title="components/chat.tsx"
 "use client";
 
-import { AssistantRuntimeProvider } from "@assistant-ui/react";
-import { useChatRuntime } from "@assistant-ui/ai-sdk";
-import { Thread } from "@/components/assistant-ui/elements/thread.aui";
+import type { PropsWithChildren } from "react";
+import {
+  Thread,
+  type ThreadComponents,
+  type ThreadGroupPart,
+} from "@/components/assistant-ui/elements/thread.aui";
+import {
+  ToolGroupContent,
+  ToolGroupRoot,
+  ToolGroupTrigger,
+} from "@/components/assistant-ui/elements/tool-group.aui";
+import { ThinkingIndicator } from "@/components/assistant-ui/elements/thinking-indicator";
 
-export default function Chat() {
-  const runtime = useChatRuntime();
+function StepsGroup({
+  group,
+  children,
+}: PropsWithChildren<{ group: ThreadGroupPart }>) {
+  const waiting = group.counts.requiresAction > 0;
   return (
-    <AssistantRuntimeProvider runtime={runtime}>
-      <Thread />
-    </AssistantRuntimeProvider>
+    <ToolGroupRoot variant="muted" defaultOpen={waiting}>
+      <ToolGroupTrigger
+        count={group.indices.length}
+        active={group.status.type === "running"}
+        label={`${group.indices.length} steps`}
+      />
+      <ToolGroupContent>{children}</ToolGroupContent>
+    </ToolGroupRoot>
+  );
+}
+
+const components: ThreadComponents = {
+  Welcome: () => <h1 className="mb-6 px-2 text-2xl">What are we building?</h1>,
+  Indicator: () => <ThinkingIndicator label="Working" />,
+  ToolGroup: StepsGroup,
+};
+
+export function Chat() {
+  return <Thread components={components} autoFocus={false} />;
+}
+```
+
+- Define `components` at module scope or memoize it. A component created during render is a new type each time, so React remounts everything under it.
+- `defaultOpen` is read once. The built-in group passes `open={open || group.counts.requiresAction > 0}` so that an approval arriving later opens the group; copy that pattern if your tools need approval.
+- `AssistantMessage` turns off `Indicator`, `ToolFallback`, `ToolGroup`, `ReasoningGroup` and `TaskGroup`, because the built-in assistant message is what reads them.
+- For the UI of one tool, set `render` on its toolkit entry. A registered UI wins over `ToolFallback`. See [toolkits](../../tools/references/toolkits.md).
+
+The user message, edit composer, action bars, suggestions and composer layout have no slots. Edit them in your `thread.aui.tsx`. That is also where `--thread-max-width`, `--composer-bg`, `--composer-radius` and `--composer-padding` are set, as inline styles on the root, so a class from outside does not override them.
+
+### What the composer button shows
+
+One place in the composer holds Send, Resume or Stop:
+
+| Button | Shown when |
+| --- | --- |
+| Stop | `s.composer.canCancel`: a run can be stopped or a send is still pending. During a voice session only for a pending send |
+| Resume | `s.thread.canResume`, and the thread composer is empty |
+| Send | Otherwise |
+
+Typing anything while a run can be resumed turns Resume back into Send. Resume appears only if the runtime supports it; see [resumable streams](../../streaming/references/resumable.md). The microphone appears when `s.thread.capabilities.dictation` is true, and the thumbs when `s.thread.capabilities.feedback` is true, so both need an adapter on the runtime.
+
+### Parts Thread does not render
+
+`Thread` leaves out source parts, message quotes, response timing and the conversation map. Add them to your copy. In `AssistantMessage`, the switch over `part.type` is the place for a new kind of part:
+
+```diff title="components/assistant-ui/elements/thread.aui.tsx"
++import { Sources } from "@/components/assistant-ui/elements/sources.aui";
+@@
+               case "data":
+                 return part.dataRendererUI;
++              case "source":
++                return <Sources {...part} />;
+```
+
+With the AI SDK, the route must also pass `sendSources: true` to `toUIMessageStream`, because it is off by default.
+
+## Thread list
+
+`thread-list` installs `thread-list.aui.tsx`. `ThreadList` renders a new thread button, a search box, the threads grouped as Today, Yesterday and Earlier, and a collapsed "Archived (n)" section. It takes no props; compose the exported parts for another layout.
+
+| Export | Reads or does |
+| --- | --- |
+| `ThreadListRoot`, `ThreadListNew` | Container and new thread button. `labelClassName` styles the button's label |
+| `ThreadListSearch` | A controlled input: `value`, `onValueChange` |
+| `ThreadListItems` | `s.threads.threadIds` filtered by `searchQuery`, with a skeleton while `s.threads.isLoading` |
+| `ThreadListArchived` | `s.threads.archivedThreadIds`. Renders nothing when there are none |
+| `ThreadListItem` | One row: title, running spinner, and a menu with Rename, Archive or Unarchive, and Delete |
+| `useThreadListGroups(query)` | The filtered indices and date groups, for your own markup |
+
+```tsx title="components/history.tsx"
+"use client";
+
+import { useState } from "react";
+import {
+  ThreadListItems,
+  ThreadListNew,
+  ThreadListRoot,
+  ThreadListSearch,
+} from "@/components/assistant-ui/elements/thread-list.aui";
+
+export function History() {
+  const [query, setQuery] = useState("");
+  return (
+    <ThreadListRoot className="w-64 p-2">
+      <ThreadListSearch value={query} onValueChange={setQuery} />
+      <ThreadListItems searchQuery={query} />
+      <ThreadListNew className="mt-2">Start over</ThreadListNew>
+    </ThreadListRoot>
   );
 }
 ```
 
-## ThreadList
+- This version has no archive section, because it leaves out `ThreadListArchived`. The modal does the same, so users of the modal cannot reach archived threads.
+- Date groups need `lastMessageAt` on the threads. Without it on any thread the list is flat.
+- Search matches titles of the loaded, unarchived threads in the browser. It does not query your backend, and the element has no "load more"; see [thread-list](../../thread-list/SKILL.md) for both.
 
-```bash
-npx assistant-ui@latest add thread-list
-```
+## Modal and sidebar shells
 
-Import from `@/components/assistant-ui/elements/thread-list.aui`. `ThreadList` takes no props of its own; it composes `ThreadListPrimitive` (`Root`, `New`, `ItemByIndex`, grouping items into Today, Yesterday, and Earlier by `lastMessageAt`), `ThreadListItemPrimitive` (`Root`, `Trigger`, `Title`, `Archive`, `Delete`), and `ThreadListItemMorePrimitive` (`Root`, `Trigger`, `Content`, `Item`, folded into the list's own keyboard focus group). It reads `s.threads.threadIds`, `s.threads.threadItems`, `s.threads.isLoading`, `s.threadListItem.id`, `s.threadListItem.title`, and `s.threadListItem.isRunning`, and calls `aui.threads.item({ id }).rename(title)`. It renders correctly against a bare `useChatRuntime()`, which starts with one thread; a runtime whose thread list is populated from persisted history (for example an `assistant-cloud` backed runtime) is what makes the search box, grouping, and multiple rows meaningful.
+| Item | Use | Notes |
+| --- | --- | --- |
+| `assistant-modal` | `<AssistantModal />` anywhere inside the provider | A floating button fixed to the bottom corner. Opens by itself whenever a run starts. Escape closes it and a click outside does not. The user can resize it, and the size is kept in `localStorage` |
+| `assistant-sidebar` | `<AssistantSidebar>{page}</AssistantSidebar>` | Your page and a `Thread` in two resizable panels. Give the parent a height |
+| `threadlist-sidebar` | `<ThreadListSidebar />` inside shadcn's `SidebarProvider` | shadcn's `Sidebar` around `ThreadList`. Replace the assistant-ui header link and GitHub footer in your copy |
 
-```tsx
-import { AssistantRuntimeProvider } from "@assistant-ui/react";
-import { useChatRuntime } from "@assistant-ui/ai-sdk";
-import { ThreadList } from "@/components/assistant-ui/elements/thread-list.aui";
+None of them takes `components`. To use `Thread` slots in the modal or the sidebar, edit the `<Thread />` line in your copy.
+
+```tsx title="app/chat/page.tsx"
+"use client";
+
 import { Thread } from "@/components/assistant-ui/elements/thread.aui";
-
-export default function Chat() {
-  const runtime = useChatRuntime();
-  return (
-    <AssistantRuntimeProvider runtime={runtime}>
-      <div className="flex h-dvh">
-        <ThreadList />
-        <Thread />
-      </div>
-    </AssistantRuntimeProvider>
-  );
-}
-```
-
-## ThreadListSidebar
-
-```bash
-npx assistant-ui@latest add threadlist-sidebar
-```
-
-Import from `@/components/assistant-ui/elements/threadlist-sidebar.aui` (note the file has no dash between `thread` and `list`, unlike the registry item's URL slug). `ThreadListSidebarProps` extends `React.ComponentProps<typeof Sidebar>`, forwarding every prop; the notable ones are `side` (`"left" | "right"`, default `"left"`), `variant` (`"sidebar" | "floating" | "inset"`, default `"sidebar"`), and `collapsible` (`"offcanvas" | "icon" | "none"`, default `"offcanvas"`, which also removes the collapse rail). It composes `Sidebar`, `SidebarHeader`, `SidebarContent` (holding `ThreadList`), `SidebarRail`, and `SidebarFooter` from `@/components/ui/resizable`-adjacent shadcn sidebar primitives; the header and footer links are placeholders meant to be replaced. It needs the same populated thread list as `ThreadList` above, and the standard shadcn `SidebarProvider` ancestor that the underlying `Sidebar` primitive expects.
-
-```tsx
-import { AssistantRuntimeProvider } from "@assistant-ui/react";
-import { useChatRuntime } from "@assistant-ui/ai-sdk";
 import { ThreadListSidebar } from "@/components/assistant-ui/elements/threadlist-sidebar.aui";
-import { Thread } from "@/components/assistant-ui/elements/thread.aui";
+import {
+  SidebarInset,
+  SidebarProvider,
+  SidebarTrigger,
+} from "@/components/ui/sidebar";
 
-export default function Chat() {
-  const runtime = useChatRuntime();
+export default function ChatPage() {
   return (
-    <AssistantRuntimeProvider runtime={runtime}>
-      <div className="flex h-dvh">
+    <SidebarProvider>
+      <div className="flex h-dvh w-full">
         <ThreadListSidebar />
-        <Thread />
+        <SidebarInset>
+          <SidebarTrigger />
+          <div className="flex-1 overflow-hidden">
+            <Thread />
+          </div>
+        </SidebarInset>
       </div>
-    </AssistantRuntimeProvider>
+    </SidebarProvider>
   );
 }
 ```
 
-## AssistantModal
+## Message parts
 
-```bash
-npx assistant-ui@latest add assistant-modal
+`Thread` already uses the first five. Install one on its own only when you compose messages from [primitives](../../primitives/SKILL.md).
+
+| Item | Export | Reads | Customize |
+| --- | --- | --- | --- |
+| `markdown-text` | `MarkdownText` | The current text part | `components`, `componentsByLanguage`, `imageOrigins`. A remote image waits for a click unless its origin is listed. See [markdown](../../markdown/SKILL.md) |
+| `reasoning` | `Reasoning`, `ReasoningRoot`, `ReasoningTrigger`, `ReasoningContent`, `ReasoningText` | The current reasoning part | `variant` is `"outline"`, `"ghost"` or `"muted"`; the trigger takes `label`, `active` and `duration` in seconds |
+| `tool-group` | `ToolGroupRoot`, `ToolGroupTrigger`, `ToolGroupContent` | Nothing; you pass `count` and `active` | `variant` as above, `label` on the trigger |
+| `tool-fallback` | `ToolFallback` and its parts | The tool call's props | See below |
+| `image`, `file` | `Image`, `File` | The part's props | An `image/*` file part is drawn as an image, audio and video files get a player |
+| `sources` | `Sources`, `SourceIcon`, `duckDuckGoFaviconUrl` | One source part | The icon is the domain's first letter. For favicons, pass `faviconUrl={duckDuckGoFaviconUrl}` to `SourceIcon` in your copy. That tells the icon host which sites were cited |
+| `directive-text` | `DirectiveText`, `createDirectiveText` | The current text part | Draws mentions such as `@file` as chips. Pass as `Text` to `MessagePrimitive.Parts` in the user message |
+| `quote` | `QuoteBlock`, `SelectionToolbar`, `ComposerQuotePreview` | The message's quote, the browser selection, the composer's quote | See below |
+| `message-timing` | `MessageTiming` | The message's recorded timing | Put it in the assistant action bar. Renders nothing until the reply has finished |
+
+`Image` and `File` shadow browser globals, so alias them on import.
+
+**Tool fallback.** `ToolFallback` shows the call's status, duration, arguments, result and error. It also draws approvals: Allow and Deny, a declared option list with an optional confirm step, a text answer, or a set of questions, and a receipt once settled. It opens itself while the call waits for the user. Reuse its parts in your own tool UI: `ToolFallback.Root`, `Trigger`, `Content`, `Args`, `Result`, `Error` and `Approval`.
+
+```tsx title="components/deploy-tool-ui.tsx"
+"use client";
+
+import type { ToolCallMessagePartComponent } from "@assistant-ui/react";
+import { ToolFallback } from "@/components/assistant-ui/elements/tool-fallback.aui";
+
+export const DeployToolUI: ToolCallMessagePartComponent<
+  { service?: string },
+  unknown
+> = ({ args, status, approval, respondToApproval }) => (
+  <div className="flex flex-col gap-2 rounded-lg border p-3 text-sm">
+    <p>Deploy {args.service ?? "service"} to production</p>
+    {approval && (
+      <ToolFallback.Approval
+        status={status}
+        approval={approval}
+        respondToApproval={respondToApproval}
+      />
+    )}
+  </div>
+);
 ```
 
-Import from `@/components/assistant-ui/elements/assistant-modal.aui`. `AssistantModal` takes no props; it wraps `Thread` in a popover anchored bottom end, triggered by a floating button. It composes `Thread` and a popover primitive, and it listens for the `thread.runStart` event through `aui.on("thread.runStart", ...)` to auto expand once the first message sends. Class hooks `aui-modal-anchor`, `aui-modal-content`, and `aui-modal-button` are available for restyling. It needs nothing beyond a runtime provider.
-
-```tsx
-import { AssistantRuntimeProvider } from "@assistant-ui/react";
-import { useChatRuntime } from "@assistant-ui/ai-sdk";
-import { AssistantModal } from "@/components/assistant-ui/elements/assistant-modal.aui";
-
-export default function App({ children }: { children: React.ReactNode }) {
-  const runtime = useChatRuntime();
-  return (
-    <AssistantRuntimeProvider runtime={runtime}>
-      {children}
-      <AssistantModal />
-    </AssistantRuntimeProvider>
-  );
-}
-```
-
-## AssistantSidebar
-
-```bash
-npx assistant-ui@latest add assistant-sidebar
-```
-
-Import from `@/components/assistant-ui/elements/assistant-sidebar.aui`. `AssistantSidebarProps` takes one required prop, `children` (rendered in the left pane). It composes `ResizablePanelGroup`, `ResizablePanel`, and `ResizableHandle` (a thin wrapper over `react-resizable-panels`, every one of its props including `defaultSize`, `minSize`, `maxSize`, and `order` forwards through) around your `children` on the left and `Thread` on the right; neither panel sets a default size, so the split starts even. It needs nothing beyond a runtime provider.
-
-```tsx
-import { AssistantRuntimeProvider } from "@assistant-ui/react";
-import { useChatRuntime } from "@assistant-ui/ai-sdk";
-import { AssistantSidebar } from "@/components/assistant-ui/elements/assistant-sidebar.aui";
-
-export default function App({ children }: { children: React.ReactNode }) {
-  const runtime = useChatRuntime();
-  return (
-    <AssistantRuntimeProvider runtime={runtime}>
-      <AssistantSidebar>{children}</AssistantSidebar>
-    </AssistantRuntimeProvider>
-  );
-}
-```
-
-## ToolFallback
-
-```bash
-npx assistant-ui@latest add tool-fallback
-```
-
-Import from `@/components/assistant-ui/elements/tool-fallback.aui`. `ToolFallback` is the default export, a complete `ToolCallMessagePartComponent` built from `ToolFallbackRoot` (a `Collapsible` that opens automatically on `"requires-action"`), `ToolFallbackTrigger`, `ToolFallbackContent`, `ToolFallbackArgs`, `ToolFallbackResult`, `ToolFallbackError`, and `ToolFallbackApproval`, all exported individually for a custom layout. It receives the tool call's `toolCallId`, `toolName`, `argsText`, `result`, `isError`, `status`, `timing`, `interrupt`, and `approval`, plus the `addResult`, `resume`, and `respondToApproval` callbacks; `useToolCallElapsed()` reads the running elapsed time from inside it. It needs no adapter, only a tool call in the stream with no dedicated renderer of its own; `Thread`'s `components.ToolFallback` slot is what swaps it out.
-
-```tsx
-import { Thread } from "@/components/assistant-ui/elements/thread.aui";
-import { MyToolCard } from "./my-tool-card";
-
-export function Chat() {
-  return <Thread components={{ ToolFallback: MyToolCard }} />;
-}
-```
-
-## ToolGroup
-
-```bash
-npx assistant-ui@latest add tool-group
-```
-
-Import from `@/components/assistant-ui/elements/tool-group.aui`. `ToolGroupRoot` (a `Collapsible` accepting `variant`, `open`, `onOpenChange`, `defaultOpen`), `ToolGroupTrigger` (`count`, `active`), and `ToolGroupContent` compose the collapsible wrapper `Thread` places around consecutive tool calls in one assistant turn; `group.status` and `group.indices` (whose length is the tool count) drive the trigger's label and spinner. It needs no adapter, only two or more consecutive tool calls; override the composition everywhere with `Thread`'s `components.ToolGroup` slot, which receives the same `group` and pre-rendered `children`.
-
-```tsx
-import { Thread } from "@/components/assistant-ui/elements/thread.aui";
-
-export function Chat() {
-  return (
-    <Thread
-      components={{
-        ToolGroup: ({ group, children }) => (
-          <MyToolGroup running={group.status.type === "running"} count={group.indices.length}>
-            {children}
-          </MyToolGroup>
-        ),
-      }}
-    />
-  );
-}
-```
-
-## Reasoning
-
-```bash
-npx assistant-ui@latest add reasoning
-```
-
-Import from `@/components/assistant-ui/elements/reasoning.aui`. `Reasoning` is a `ReasoningMessagePartComponent` that renders one ungrouped reasoning part's `text` as markdown with no disclosure chrome; `ReasoningRoot`, `ReasoningTrigger`, `ReasoningContent`, `ReasoningText`, and `ReasoningFade` (re-exported from the standalone module, with `ReasoningRoot` additionally locking the thread viewport's scroll during the disclosure animation) build the collapsible trace around consecutive parts. It reads the reasoning part's own `text`, `status`, and `unstable_summary` fields rather than global state selectors. Group consecutive reasoning parts with `MessagePrimitive.GroupedParts` and `groupPartByType`, the same composition `Thread` itself uses; the kit's own `ReasoningGroup` export targets an older `components.ReasoningGroup` prop and should be avoided in new code. It needs a model or runtime that streams `reasoning` parts; `Thread` already ships this composition, so most apps never call these pieces directly.
-
-```tsx
-import { MessagePrimitive, groupPartByType } from "@assistant-ui/react";
-import {
-  ReasoningContent,
-  ReasoningRoot,
-  ReasoningText,
-  ReasoningTrigger,
-} from "@/components/assistant-ui/elements/reasoning.aui";
-
-<MessagePrimitive.GroupedParts groupBy={groupPartByType({ reasoning: ["group-reasoning"] })}>
-  {({ part, children }) => {
-    if (part.type !== "group-reasoning") return null;
-    const running = part.status.type === "running";
-    return (
-      <ReasoningRoot streaming={running}>
-        <ReasoningTrigger active={running} />
-        <ReasoningContent aria-busy={running}>
-          <ReasoningText>{children}</ReasoningText>
-        </ReasoningContent>
-      </ReasoningRoot>
-    );
-  }}
-</MessagePrimitive.GroupedParts>;
-```
-
-## Sources
-
-```bash
-npx assistant-ui@latest add sources
-```
-
-Import from `@/components/assistant-ui/elements/sources.aui`. `Sources` is the `Source` message part renderer, passed to `MessagePrimitive.Parts` as `components.Source`; `Sources.Root` (the link for a `url` source, accepting `variant`, `size`, `href`), `Sources.Icon` (favicon, with an optional `faviconUrl` resolver, falling back to a single letter), and `Sources.Title` (truncated title or domain) are exported for a custom renderer. It reads the source part's own `sourceType`, `id`, `url`, `title`, `mediaType`, and `filename` fields. It needs the model or backend to actually emit `source` parts, for example a web search tool or a retrieval backend that reports citations; a `document` source never links out, and a `url` source with an empty `url` renders nothing.
+**Quote.** All three parts go into your `thread.aui.tsx`: `<SelectionToolbar />` as a child of `ThreadPrimitive.Root`, `<ComposerQuotePreview />` above the composer input, and this in the user message above its parts:
 
 ```tsx
 import { MessagePrimitive } from "@assistant-ui/react";
-import { Sources } from "@/components/assistant-ui/elements/sources.aui";
+import { QuoteBlock } from "@/components/assistant-ui/elements/quote.aui";
 
-<MessagePrimitive.Parts components={{ Source: Sources }} />;
+<MessagePrimitive.Quote>
+  {(quote) => <QuoteBlock {...quote} />}
+</MessagePrimitive.Quote>;
 ```
 
-## Attachment
+The quote is stored in message metadata, so the model sees it only if the route calls `injectQuoteContext(messages)` from `@assistant-ui/ai-sdk` before `convertToModelMessages`.
 
-```bash
-npx assistant-ui@latest add attachment
-```
+## Composer parts
 
-Import from `@/components/assistant-ui/elements/attachment.aui`. `ComposerAttachments` (wraps `ComposerPrimitive.Attachments`), `ComposerAddAttachment` (wraps `ComposerPrimitive.AddAttachment`, renders `null` while the composer is not editable), and `UserMessageAttachments` (wraps `MessagePrimitive.Attachments`) compose `AttachmentPrimitive.Root`, `.Name`, and `.Remove`, plus `ComposerPrimitive.AttachmentDropzone`. It reads `s.attachment.type`, `s.attachment.name`, `s.attachment.status.type`, and `aui.attachment.source`. It needs an `AttachmentAdapter` (or a `CompositeAttachmentAdapter` combining `SimpleImageAttachmentAdapter`, `SimpleTextAttachmentAdapter`, or `CloudFileAttachmentAdapter`) registered under `adapters.attachments` on the runtime hook; `s.thread.capabilities.attachments` reflects whether one is configured, and without one the dropzone and add button no-op.
+| Item | Export | Reads | Notes |
+| --- | --- | --- | --- |
+| `attachment` | `ComposerAddAttachment`, `ComposerAttachments`, `UserMessageAttachments` | The composer's and message's attachments | In `Thread` already. The add button is always there, but it is disabled unless `s.thread.capabilities.attachments` is true. Add an attachment adapter, or remove the button from your copy |
+| `follow-up-suggestions` | `ThreadFollowupSuggestions` | `s.thread.suggestions` while no run is active | In `Thread` already. Suggestions for a new chat come from the `Suggestions` config, not from here |
+| `composer-trigger-popover` | `ComposerTriggerPopover` | The composer's text at the trigger character | Needs `ComposerPrimitive.TriggerPopoverRoot` around the composer, and exactly one of `directive` or `action`. See [mentions](../../primitives/references/mentions.md) |
+| `model-selector` | `ModelSelector` | Writes to the model context | See below |
+| `context-display` | `ContextDisplay.Ring`, `.Bar`, `.Text` | Token usage from the latest assistant message | See below |
 
-```tsx
-import { ComposerPrimitive, MessagePrimitive } from "@assistant-ui/react";
-import { useChatRuntime } from "@assistant-ui/ai-sdk";
+**Model selector.** Put it in the `ComposerExtra` slot. It sends the choice as `config.modelName`, and the effort as `config.reasoningEffort` for models with `efforts`.
+
+```tsx title="components/chat-with-models.tsx"
+"use client";
+
+import { ModelSelector } from "@/components/assistant-ui/elements/model-selector.aui";
 import {
-  ComposerAddAttachment,
-  ComposerAttachments,
-  UserMessageAttachments,
-} from "@/components/assistant-ui/elements/attachment.aui";
+  Thread,
+  type ThreadComponents,
+} from "@/components/assistant-ui/elements/thread.aui";
 
-const runtime = useChatRuntime({
-  adapters: { attachments: myAttachmentAdapter },
-});
-
-function Composer() {
-  return (
-    <ComposerPrimitive.Root>
-      <ComposerPrimitive.AttachmentDropzone>
-        <ComposerAttachments />
-        <ComposerPrimitive.Input placeholder="Send a message..." />
-        <ComposerAddAttachment />
-      </ComposerPrimitive.AttachmentDropzone>
-    </ComposerPrimitive.Root>
-  );
-}
-
-function UserMessage() {
-  return (
-    <MessagePrimitive.Root>
-      <UserMessageAttachments />
-      <MessagePrimitive.Parts />
-    </MessagePrimitive.Root>
-  );
-}
-```
-
-## Image
-
-```bash
-npx assistant-ui@latest add image
-```
-
-Import from `@/components/assistant-ui/elements/image` (no `.aui` suffix; it is a message part renderer, not a scope reader). `Image` is the `Image` message part renderer, passed to `MessagePrimitive.Parts` as `components.Image`; `Image.Root` (`variant`, `size`), `Image.Preview`, `Image.Zoom`, `Image.Filename`, `Image.Generating`, `Image.ContentFilterError`, and `Image.Actions` (download, copy, and an optional regenerate button, not rendered by default) are exported individually. It reads the image part's `image`, `filename`, and `status` fields. It needs the model or backend to emit `image` parts, for example an image generation tool; `status.type === "running"` shows the generating placeholder and a `content-filter` incomplete reason shows the blocked message.
-
-```tsx
-import { MessagePrimitive } from "@assistant-ui/react";
-import { Image } from "@/components/assistant-ui/elements/image";
-
-<MessagePrimitive.Parts components={{ Image }} />;
-```
-
-## File
-
-```bash
-npx assistant-ui@latest add file
-```
-
-Import from `@/components/assistant-ui/elements/file` (no `.aui` suffix). `File` is the `File` message part renderer, passed to `MessagePrimitive.Parts` as `components.File`; `File.Root` (`variant`, `size`), `File.Icon` (chosen from `mimeType`), `File.Name`, `File.Size`, and `File.Download` (renders nothing when `data` cannot produce a safe `href`) are exported individually. It reads the file part's `filename`, `data`, `mimeType`, and `sourceType` fields. It needs the backend to emit `file` parts; the download link only renders for base64 or `data:` URI payloads, or a URL that starts with `http(s)://` or `blob:`.
-
-```tsx
-import { MessagePrimitive } from "@assistant-ui/react";
-import { File } from "@/components/assistant-ui/elements/file";
-
-<MessagePrimitive.Parts components={{ File }} />;
-```
-
-## Quote
-
-```bash
-npx assistant-ui@latest add quote
-```
-
-Import from `@/components/assistant-ui/elements/quote.aui`. `QuoteBlock` (typed as a `QuoteMessagePartComponent`, usable as `components.Quote`) renders the quote attached to a message; `SelectionToolbar.Root` and `.Quote` mount a floating toolbar while a text selection resolves to exactly one message; `ComposerQuotePreview.Root`, `.Icon`, `.Text`, and `.Dismiss` show the pending quote inside the composer. It reads `s.composer.quote` and calls `useMessageQuote()` and `aui.composer.setQuote(quote)`. It needs no special adapter; on the server, `injectQuoteContext(messages)` from `@assistant-ui/ai-sdk` prepends each quoted user message's text as a blockquote before `convertToModelMessages`.
-
-```tsx
-import { MessagePrimitive, ThreadPrimitive, ComposerPrimitive } from "@assistant-ui/react";
-import {
-  ComposerQuotePreview,
-  QuoteBlock,
-  SelectionToolbar,
-} from "@/components/assistant-ui/elements/quote.aui";
-
-function AssistantMessage() {
-  return (
-    <MessagePrimitive.Root>
-      <QuoteBlock />
-      <MessagePrimitive.Parts />
-      <SelectionToolbar.Root>
-        <SelectionToolbar.Quote />
-      </SelectionToolbar.Root>
-    </MessagePrimitive.Root>
-  );
-}
-
-function Composer() {
-  return (
-    <ComposerPrimitive.Root>
-      <ComposerQuotePreview.Root>
-        <ComposerQuotePreview.Text />
-        <ComposerQuotePreview.Dismiss />
-      </ComposerQuotePreview.Root>
-      <ComposerPrimitive.Input />
-    </ComposerPrimitive.Root>
-  );
-}
-```
-
-## ModelSelector
-
-```bash
-npx assistant-ui@latest add model-selector
-```
-
-Import from `@/components/assistant-ui/elements/model-selector.aui`. `ModelSelector` takes `models` (required `ModelOption[]`, each `{ id, name, description?, icon?, disabled?, keywords?, efforts? }`), `value` / `defaultValue`, `onValueChange`, `effort` / `defaultEffort`, `onEffortChange`, `searchable` (default `false`), `variant`, `size`, `align`, and `className` / `contentClassName`. It composes `ModelSelectorRoot` and the re-exported `ModelSelectorTrigger`, `ModelSelectorValue`, `ModelSelectorContent`, `ModelSelectorSearch`, `ModelSelectorList`, `ModelSelectorGroup`, `ModelSelectorItem`, and `ModelSelectorEffort`. On selection it calls `aui.modelContext.register()` with `config.modelName` (and `config.reasoningEffort` when supported); it needs `AssistantChatTransport` from `@assistant-ui/ai-sdk` to forward `config` in the request body, and a server route that reads `config.modelName` and `config.reasoningEffort` back out.
-
-```tsx
-import { ModelSelector, type ModelOption } from "@/components/assistant-ui/elements/model-selector.aui";
-
-const MODELS: ModelOption[] = [
-  { id: "claude-sonnet-4-6", name: "Claude Sonnet", efforts: true },
-  { id: "gpt-5.6-luna", name: "GPT-5.6 Luna" },
+const models = [
+  { id: "fast", name: "Fast" },
+  { id: "deep", name: "Deep", efforts: true },
 ];
 
-export function ModelPicker() {
-  return <ModelSelector models={MODELS} searchable />;
+const components: ThreadComponents = {
+  ComposerExtra: () => (
+    <ModelSelector models={models} defaultValue="fast" size="sm" />
+  ),
+};
+
+export function ChatWithModels() {
+  return <Thread components={components} />;
 }
 ```
 
-## Voice (orb)
+Nothing changes until your route reads `config` from the request body and maps `config.modelName` to a model. Map it through a list you allow; the value comes from the client.
 
-```bash
-npx assistant-ui@latest add voice
+**Context display.** It needs `modelContextWindow` and token usage in the message metadata. With the AI SDK, return it from the route and the display appears after the first reply:
+
+```ts title="app/api/chat/route.ts"
+import { openai } from "@ai-sdk/openai";
+import {
+  convertToModelMessages,
+  createUIMessageStreamResponse,
+  streamText,
+  toUIMessageStream,
+} from "ai";
+
+export async function POST(req: Request) {
+  const { messages } = await req.json();
+  const result = streamText({
+    model: openai("gpt-6-luna"),
+    messages: await convertToModelMessages(messages),
+    abortSignal: req.signal,
+  });
+  return createUIMessageStreamResponse({
+    stream: toUIMessageStream({
+      stream: result.stream,
+      messageMetadata: ({ part }) =>
+        part.type === "finish" ? { usage: part.totalUsage } : undefined,
+    }),
+  });
+}
 ```
 
-Import from `@/components/assistant-ui/elements/voice.aui`. `VoiceOrb` (an animated canvas that derives `state` and `volume` from the session unless overridden) and `VoiceControl` (status dot plus connect, "Connecting...", mute, and disconnect, switched by session status) compose `VoiceStatusDot`, `VoiceConnectButton`, `VoiceMuteButton`, and `VoiceDisconnectButton`, all exported independently; `deriveVoiceOrbState(voiceState)` exposes the state resolution logic. It reads `s.thread.capabilities.voice`, `s.thread.voice`, `s.thread.voice?.status.type`, `s.thread.voice?.isMuted`, `s.thread.voice?.mode`, and calls `useVoiceVolume()` and `useVoiceControls()`. It needs a `RealtimeVoiceAdapter` registered under `adapters.voice` on the runtime hook; nothing renders correctly without one.
+Pass `usage` yourself when you do not use the AI SDK.
 
-```tsx
-import { useChatRuntime } from "@assistant-ui/ai-sdk";
-import { AuiIf } from "@assistant-ui/react";
-import { Thread } from "@/components/assistant-ui/elements/thread.aui";
-import { VoiceControl, VoiceOrb } from "@/components/assistant-ui/elements/voice.aui";
+## Tasks and subagents
 
-const runtime = useChatRuntime({
-  adapters: { voice: myVoiceAdapter },
-});
+A tool call whose part has nested `messages` is a task. `Thread` shows it as an ordinary tool call until you opt in:
 
-export default function Chat() {
+```tsx title="components/agent-chat.tsx"
+"use client";
+
+import { TaskTray } from "@/components/assistant-ui/elements/agent-status.aui";
+import { TaskGroup } from "@/components/assistant-ui/elements/task-card.aui";
+import {
+  Thread,
+  type ThreadComponents,
+} from "@/components/assistant-ui/elements/thread.aui";
+
+const components: ThreadComponents = { TaskGroup };
+
+export function AgentChat() {
   return (
-    <div className="flex h-full flex-col">
-      <AuiIf condition={(s) => s.thread.capabilities.voice}>
-        <VoiceOrb />
-        <VoiceControl />
-      </AuiIf>
-      <Thread />
+    <div className="flex h-dvh flex-col">
+      <header className="flex justify-end p-2">
+        <TaskTray />
+      </header>
+      <div className="min-h-0 flex-1">
+        <Thread components={components} />
+      </div>
     </div>
   );
 }
 ```
 
-## MessageTiming
+- `task-card` exports `TaskGroup` (parallel tasks, four at a time) and `TaskCard`, which takes a tool call as `part`. A card shows state, elapsed time, the nested transcript, any pending approval and the result.
+- `agent-status` exports `AgentStatus`, a pill that exists only while a task runs or waits, and `TaskTray`, which stays afterwards and lists every task. Both read `s.thread.tasks`.
+- The label is the first string among the arguments `description`, `task`, `title`, `name`, `prompt`, `query` and `instructions`, then the tool name. The tag comes from `subagent_type`, `subagentType`, `agent` or `model`.
+- A tool with a registered UI skips `TaskGroup`. Return `<TaskCard part={props} />` from its `render` to keep the card.
 
-```bash
-npx assistant-ui@latest add message-timing
-```
+How runtimes produce nested messages is in [multi-agent](../../tools/references/multi-agent.md).
 
-Import from `@/components/assistant-ui/elements/message-timing.aui`. `MessageTiming` takes `className` and `side` (`"top" | "right" | "bottom" | "left"`, default `"right"`); it renders `null` until `totalStreamTime` is set, so a still streaming message shows nothing rather than a placeholder. It reads `s.message.metadata.timing` (equivalently `useMessageTiming()`), which carries `streamStartTime`, `firstTokenTime?`, `totalStreamTime?`, `tokenCount?`, `tokensPerSecond?`, `totalChunks`, and `toolCallCount`. It needs no adapter beyond a runtime that records timing metadata, which `@assistant-ui/ai-sdk`'s chat runtime does automatically.
+## Voice
 
-```tsx
-import { MessagePrimitive } from "@assistant-ui/react";
-import { MessageTiming } from "@/components/assistant-ui/elements/message-timing.aui";
+Both items need a realtime voice adapter on the runtime, see [voice](../../runtime/references/voice.md). Check `s.thread.capabilities.voice` before showing them.
 
-function AssistantMessage() {
-  return (
-    <div>
-      <MessagePrimitive.Parts />
-      <MessageTiming side="top" />
-    </div>
-  );
-}
-```
+- `voice` exports `VoiceOrb`, which follows the session's state and volume, and `VoiceControl`, a bar with connect, mute and disconnect. The connect button is disabled while a text run is active.
+- `voice-conversation` exports `VoiceConversation`, a call screen with orb, caption and the last two turns. It renders nothing unless a session is active, so it cannot start a call; pair it with `VoiceConnectButton` from `voice`.
 
-## ContextDisplay
+Spoken turns stay in the thread as messages, and `Thread` draws them as compact voice rows.
 
-```bash
-npx assistant-ui@latest add context-display
-```
+## Conversation map
 
-Import from `@/components/assistant-ui/elements/context-display.aui`. `ContextDisplay.Ring`, `ContextDisplay.Bar`, and `ContextDisplay.Text` are the three presets, each taking `modelContextWindow` (required), `className`, `side` (default `"top"`), and an optional `usage` override; `ContextDisplay.Root`, `.Trigger`, and `.Content` compose a custom layout from the same pieces. It reads `useThreadTokenUsage()` (extracted from the latest assistant message's `metadata.usage` or summed `metadata.steps`) and `s.threadListItem.id` as the running total's reset key. It needs no adapter beyond `@assistant-ui/ai-sdk`'s usage reporting; `Root` renders nothing until usage exists.
+`conversation-map` exports `ConversationMapAui`, a rail with one tick per turn that previews and scrolls to it. Put it in your `thread.aui.tsx` as the first child of `ThreadPrimitive.Viewport`, since it reads that viewport and sticks to its top:
 
 ```tsx
-import { ContextDisplay } from "@/components/assistant-ui/elements/context-display.aui";
+import { ThreadPrimitive } from "@assistant-ui/react";
+import { ConversationMapAui } from "@/components/assistant-ui/elements/conversation-map.aui";
 
-<ContextDisplay.Bar modelContextWindow={128000} />;
+<ThreadPrimitive.Viewport className="relative overflow-y-auto">
+  <ConversationMapAui side="left" className="max-sm:hidden" />
+  {messagesAndComposer}
+</ThreadPrimitive.Viewport>;
 ```
 
-## FollowUpSuggestions
+## MCP connectors
 
-```bash
-npx assistant-ui@latest add follow-up-suggestions
-```
-
-Import from `@/components/assistant-ui/elements/follow-up-suggestions.aui`. `ThreadFollowupSuggestions` takes no props; it composes `ThreadPrimitive.Suggestion` (one chip per suggestion, taking `prompt` and `send`) in a horizontally scrolling row. It reads `s.thread.suggestions` (`{ prompt, title?, label? }[]`), `s.thread.isEmpty`, and `s.thread.isRunning`; the row renders only once the thread is non-empty, idle, and has at least one suggestion. It needs the runtime's `suggestions` option configured through `AuiConfig({ suggestions: Suggestions([...]) })`.
-
-```tsx
-import { AssistantRuntimeProvider, AuiConfig, Suggestions } from "@assistant-ui/react";
-import { useChatRuntime } from "@assistant-ui/ai-sdk";
-
-function App({ children }: { children: React.ReactNode }) {
-  const runtime = useChatRuntime();
-  const config = AuiConfig({
-    suggestions: Suggestions(["What's the weather?", "Tell me a joke"]),
-  });
-
-  return (
-    <AssistantRuntimeProvider runtime={runtime} config={config}>
-      {children}
-    </AssistantRuntimeProvider>
-  );
-}
-```
-
-## DirectiveText
-
-```bash
-npx assistant-ui@latest add directive-text
-```
-
-Import from `@/components/assistant-ui/elements/directive-text.aui`. `DirectiveText` is a ready to use `TextMessagePartComponent` that parses assistant-ui's default `:type[label]{name=id}` mention syntax into inline chips, passed to `MessagePrimitive.Parts` as `components.Text`; `createDirectiveText(formatter, options?)` builds a custom one around any `DirectiveTextFormatter` (an object with a `parse(text)` method), with `options.iconMap` and `options.fallbackIcon` controlling per type icons. It reads the text as segments of `kind: "text" | "mention"`, each mention carrying `type`, `label`, and `id`. It needs message text that actually contains directive syntax; text with no matches renders as the bare string with no wrapper.
-
-```tsx
-import { MessagePrimitive } from "@assistant-ui/react";
-import { DirectiveText } from "@/components/assistant-ui/elements/directive-text.aui";
-
-<MessagePrimitive.Parts components={{ Text: DirectiveText }} />;
-```
-
-## ComposerTriggerPopover
-
-```bash
-npx assistant-ui@latest add composer-trigger-popover
-```
-
-Import from `@/components/assistant-ui/elements/composer-trigger-popover.aui`. `ComposerTriggerPopover` takes `char` (required trigger character), `matcher`, `adapter` (required), `directive` or `action` (mutually exclusive: insert a directive chip, or fire a handler), `iconMap`, `fallbackIcon`, `backLabel`, `emptyCategoriesLabel`, `emptyItemsLabel`, `isLoading`, and `loadingLabel`. It needs an `Unstable_TriggerAdapter` (`categories()`, `categoryItems(id)`, optional `search(query)`), typically built with `unstable_useMentionAdapter`, `unstable_useSlashCommandAdapter`, or `unstable_useLiveCompletionAdapter`; while a popover is open it also drives `aria-controls` and `aria-activedescendant` on the nearest `ComposerPrimitive.Input`.
-
-```tsx
-import { ComposerTriggerPopover, unstable_useSlashCommandAdapter } from "@/components/assistant-ui/elements/composer-trigger-popover.aui";
-
-function ComposerCommands() {
-  const { adapter, action } = unstable_useSlashCommandAdapter({
-    commands: [{ id: "clear", label: "Clear chat", execute: () => clearThread() }],
-  });
-
-  return <ComposerTriggerPopover char="/" adapter={adapter} action={action} />;
-}
-```
-
-## McpConfig
-
-```bash
-npx assistant-ui@latest add mcp-config
-```
-
-Import from `@/components/assistant-ui/elements/mcp-config.aui`. `McpConfigDialog` takes one optional prop, `children` (a custom trigger element; with none it renders its own outlined plug icon button). It composes `McpManagerPrimitive` (`Root`, `Connectors`, `CustomServers`, `AddCustomTrigger`), `McpServerPrimitive` (`Root`, `Name`, `ConnectButton`, `OAuthLink`, `DisconnectButton`, `RemoveButton`, plus `Status`, `Error`, `Icon`, `Tools`, `ToolName` for a more detailed view), and `McpAddFormPrimitive` (`Root`, `NameField`, `UrlField`, `AuthSelect`, `AuthFields`, `Submit`, `Cancel`, `Error`). It reads `s.mcp.isHydrated`, `s.mcp.connectors`, `s.mcp.customServers`, `s.mcpServer.connectionState`, `s.mcpServer.lastError`, and `s.mcpServer.authorizationUrl`, and calls `aui.mcp.addCustomServer(input)`, `aui.mcp.removeServer(id)`, and `aui.mcpServer.connect()` / `.disconnect()` / `.remove()`. It needs the `mcp` scope mounted with `McpManagerResource` from `@assistant-ui/react-mcp`, registered through `AuiConfig` alongside the runtime the same way `tools` is, not through `useAui({ ... })` (which takes no arguments in current versions).
-
-```tsx
-import { AssistantRuntimeProvider, AuiConfig } from "@assistant-ui/react";
-import { McpManagerResource } from "@assistant-ui/react-mcp";
-import { useChatRuntime } from "@assistant-ui/ai-sdk";
-import { McpConfigDialog } from "@/components/assistant-ui/elements/mcp-config.aui";
-
-const config = AuiConfig({
-  mcp: McpManagerResource({
-    connectors: [
-      { id: "linear", name: "Linear", url: "https://mcp.linear.app/mcp", auth: { type: "oauth" } },
-    ],
-  }),
-});
-
-export function App({ children }: { children: React.ReactNode }) {
-  const runtime = useChatRuntime();
-  return (
-    <AssistantRuntimeProvider runtime={runtime} config={config}>
-      <McpConfigDialog />
-      {children}
-    </AssistantRuntimeProvider>
-  );
-}
-```
-
-## ConversationMap
-
-```bash
-npx assistant-ui@latest add conversation-map
-```
-
-The catalog lists `conversation-map` as a runtime-connected element (registry item `conversation-map`, installed to `components/assistant-ui/elements/conversation-map.aui.tsx`, import path `@/components/assistant-ui/elements/conversation-map.aui`), but its docs page is not part of this snapshot: `catalog.md`'s own row for it carries no description, and no `elements/conversation-map.mdx` exists among the source pages. This reference does not guess its props, slots, primitives, or state selectors; confirm them against the live page at [assistant-ui.com/elements/conversation-map](https://www.assistant-ui.com/elements/conversation-map) before using it. See [thread-list](../../thread-list/SKILL.md) for the related `thread-search` and `threadlist-sidebar` elements that do have full references.
-
-## MarkdownText
-
-```bash
-npx assistant-ui@latest add markdown-text
-```
-
-Import from `@/components/assistant-ui/elements/markdown-text` (no `.aui` suffix). `MarkdownText` takes one prop, `components` (merged onto the default element renderers for `h1` through `h6`, `p`, `a`, `blockquote`, `ul`, `ol`, `hr`, `table`, `th`, `td`, `tr`, `li`, `strong`, `sup`, `pre`, `code`, and `CodeHeader`; missing keys fall back to the defaults, and `SyntaxHighlighter` defaults to plain, unhighlighted code). There is no `className` prop, and `smooth` and `defer` are fixed on. It composes `MarkdownTextPrimitive`, which reads the current message part through `useMessagePartText()` and must render inside a text or reasoning part scope. It needs no adapter; register it as the text renderer, and set `components.SyntaxHighlighter` to `ShikiHighlighter` or `SyntaxHighlighter` for highlighted code fences.
-
-```tsx
-import { MessagePrimitive } from "@assistant-ui/react";
-import { MarkdownText } from "@/components/assistant-ui/elements/markdown-text";
-import { ShikiHighlighter } from "@/components/assistant-ui/elements/shiki-highlighter.aui";
-
-<MessagePrimitive.Parts
-  components={{
-    Text: () => <MarkdownText components={{ SyntaxHighlighter: ShikiHighlighter }} />,
-  }}
-/>;
-```
-
-## ShikiHighlighter
-
-```bash
-npx assistant-ui@latest add shiki-highlighter
-```
-
-Import from `@/components/assistant-ui/elements/shiki-highlighter.aui` (it carries the `.aui` suffix even though it is used as a renderer, since it reads the current message part's streaming status). It takes `code` (required), `language` (required, passed to `useShikiHighlighter`), `theme` (default `{ dark: "github-dark-default", light: "github-light-default" }`), `streaming` (skips tokenization while true), `delay` (default `150`ms), `className`, and every other `react-shiki` option except `addDefaultStyles` and `showLanguage`. It reads `s.optional.part?.status.type === "running"` internally and forwards it as `streaming`, so you never pass that prop yourself when it is wired into `MarkdownText`. It needs no separate adapter; drop it into `MarkdownText`'s `components.SyntaxHighlighter` slot.
-
-```tsx
-import { MarkdownText } from "@/components/assistant-ui/elements/markdown-text";
-import { ShikiHighlighter } from "@/components/assistant-ui/elements/shiki-highlighter.aui";
-
-<MarkdownText components={{ SyntaxHighlighter: ShikiHighlighter }} />;
-```
-
-## SyntaxHighlighter
-
-```bash
-npx assistant-ui@latest add syntax-highlighter
-```
-
-Import from `@/components/assistant-ui/elements/syntax-highlighter` (no `.aui` suffix; it takes every value as props rather than reading a scope). It takes `language` (required, selects the Prism grammar), `code` (required), and `components` (required, `{ Pre, Code }` tag components it renders into). `MarkdownText`'s code block pipeline supplies all three automatically once wired in; you do not call it directly. It composes a light and a dark `Coldark` themed `Pre`, both mounted, with Tailwind `dark:` classes toggling visibility. It needs no adapter; use it as an alternative to `ShikiHighlighter` in `MarkdownText`'s `components.SyntaxHighlighter` slot.
-
-```tsx
-import { MarkdownText } from "@/components/assistant-ui/elements/markdown-text";
-import { SyntaxHighlighter } from "@/components/assistant-ui/elements/syntax-highlighter";
-
-<MarkdownText components={{ SyntaxHighlighter }} />;
-```
-
-## MermaidDiagram
-
-```bash
-npx assistant-ui@latest add mermaid-diagram
-```
-
-Import from `@/components/assistant-ui/elements/mermaid-diagram.aui` (it carries the `.aui` suffix for the same streaming-status reason as `ShikiHighlighter`). `MermaidDiagram` takes `code` (required Mermaid source; flowcharts, sequence, class, state, entity relationship diagrams, and XY charts render, other types fall back to a raw source view), `streaming` (default `false`, shows a skeleton instead of parsing), and `className`; `MermaidZoom` takes `svg` and `children` for the full screen zoom overlay. It reads `s.optional.part?.status.type === "running"` and forwards it as `streaming`, matching `ShikiHighlighter`. It needs no separate adapter; wire it into `MarkdownText`'s per language code block slot so a ` ```mermaid ` fence renders through it instead of as plain code.
-
-```tsx
-import { MarkdownText } from "@/components/assistant-ui/elements/markdown-text";
-import { MermaidDiagram } from "@/components/assistant-ui/elements/mermaid-diagram.aui";
-
-<MarkdownText components={{ componentsByLanguage: { mermaid: { SyntaxHighlighter: MermaidDiagram } } }} />;
-```
-
-## GenerativeUI
-
-```bash
-npx assistant-ui@latest add generative-ui
-```
-
-Import from `@/components/assistant-ui/elements/generative-ui` (no `.aui` suffix). The runtime side is `JSONGenerativeUI` from `@assistant-ui/generative-ui/react`: `new JSONGenerativeUI({ library, actions? })` builds a tool's parameter schema from the library's Zod `properties`; `.present(options?)` (`{ display?: "standalone" }`) returns a frontend tool whose `render` draws the model's `{ _type, ...props }` tree through the library, and `.promptUser()` returns the same rendering as a human in the loop tool. It needs `defineToolkit` and `Tools({ toolkit })` registration like any other tool; `styledGenerativeUILibrary`, the catalog styled `GenerativeUILibrary`, is exported from the local file for both the runtime and standalone paths.
-
-```tsx
-import { AssistantRuntimeProvider, AuiConfig, Tools } from "@assistant-ui/react";
-import { useChatRuntime } from "@assistant-ui/ai-sdk";
-import { JSONGenerativeUI } from "@assistant-ui/generative-ui/react";
-import { defineToolkit } from "@assistant-ui/react";
-import { styledGenerativeUILibrary } from "@/components/assistant-ui/elements/generative-ui";
-
-const generative = new JSONGenerativeUI({ library: styledGenerativeUILibrary });
-const toolkit = defineToolkit({ present: generative.present() });
-const config = AuiConfig({ tools: Tools({ toolkit }) });
-
-export function App({ children }: { children: React.ReactNode }) {
-  const runtime = useChatRuntime();
-  return (
-    <AssistantRuntimeProvider runtime={runtime} config={config}>
-      {children}
-    </AssistantRuntimeProvider>
-  );
-}
-```
+`mcp-config` exports `McpConfigDialog`, a dialog where users connect MCP servers. It needs the `mcp` scope from `McpManagerResource` in `@assistant-ui/react-mcp`. Pass an element as `children` to use your own trigger. Setup is in [react-mcp](../../react-mcp/SKILL.md).

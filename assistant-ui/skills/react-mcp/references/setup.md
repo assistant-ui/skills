@@ -1,64 +1,121 @@
-# MCP manager setup
+# Manager setup
 
-Mount `McpManagerResource` in an `AuiConfig` to give an assistant-ui subtree an `mcp` scope. The manager owns application declared connectors, persisted user added servers, auth state, connections, and the frontend tool registration surface.
+Options for connectors and the manager, where data is stored, and how to read and drive the manager from code.
 
-## Contents
+- [Connector and server options](#connector-and-server-options)
+- [Manager options](#manager-options)
+- [Storage](#storage)
+- [Switching users](#switching-users)
+- [State](#state)
+- [Methods](#methods)
+- [Reading resources](#reading-resources)
 
-- [Connectors](#connectors)
-- [Manager configuration](#manager-configuration)
-- [Storage and scope identity](#storage-and-scope-identity)
-- [State, methods, and resources](#state-methods-and-resources)
+## Connector and server options
 
-## Connectors
+`defineConnector` checks the id and returns the object. `aui.mcp.addCustomServer` takes the same fields except `id` and `icon`, and creates the id.
 
-`defineConnector` validates an application preset. `id`, `name`, `url`, and `auth` are required. IDs must be unique because they drive server lookup, OAuth routing, persisted auth state, and namespaced tool names.
+| Field | Meaning |
+| --- | --- |
+| `id` | Unique, without `__`. Part of tool names, storage keys and the OAuth state, so do not change it later |
+| `name`, `url`, `icon` | What the user sees, and the Streamable HTTP endpoint |
+| `auth` | `none`, `bearer` or `oauth`, see [oauth.md](./oauth.md) |
+| `requireApproval` | Default on. `false` lets the server's tools run without asking |
+| `elicitation` | Default on. `false` tells the server that you cannot answer form requests |
+| `connectionTimeout` | Milliseconds for connecting plus listing tools. Overrides the manager's value |
+| `cache` | `{ defaultTtlMs }` for the client's response cache |
 
-```ts
-import { defineConnector } from "@assistant-ui/react-mcp";
+## Manager options
 
-const connectors = [
-  defineConnector({
-    id: "linear",
-    name: "Linear",
-    url: "https://mcp.linear.app",
-    auth: { type: "oauth", scopes: ["read"] },
-    icon: "/icons/linear.svg",
-    connectionTimeout: 10_000,
-    cache: { defaultTtlMs: 30_000 },
-  }),
-  defineConnector({
-    id: "weather",
-    name: "Weather",
-    url: "https://mcp.example.com/weather",
-    auth: { type: "none" },
-    elicitation: false,
-  }),
-];
+`McpManagerResource` goes into the `mcp` scope of an `AuiConfig`, on `AssistantRuntimeProvider` or on an `AuiProvider` below it.
+
+| Option | Default |
+| --- | --- |
+| `connectors` | none. Keep the array at module scope |
+| `storage` | `McpLocalStorage()` |
+| `oauthRedirectUri` | `/mcp/callback` on the current origin |
+| `autoConnect` | `true` |
+| `connectionTimeout` | none |
+
+With `autoConnect`, a server connects on its own when it needs no sign-in or when usable credentials are stored. Other servers wait for `connect()`. Nothing retries after a failure, so always show a connect button.
+
+Do not write `window.location.origin` in the component body to build `oauthRedirectUri`. A client component also renders on the server, where `window` does not exist. Use a public environment variable for a different address.
+
+Without a chat runtime above it, the manager still works, and you call tools yourself through `callTool`.
+
+## Storage
+
+One storage object holds custom servers and all credentials.
+
+| Storage | Use |
+| --- | --- |
+| `McpLocalStorage({ keyPrefix })` | Prototypes. Tokens are plain text that any script on the page can read. Keys start with `aui-mcp:` |
+| `McpMemoryStorage()` | Tests, or sessions that should forget everything on reload |
+| `McpCustomStorage({ ... })` | Production: your own endpoint, protected by the user's session |
+
+```ts title="app/mcp-storage.ts"
+import {
+  McpCustomStorage,
+  type MCPCustomServerRecord,
+  type MCPPersistedAuthState,
+} from "@assistant-ui/react-mcp";
+
+const request = async (path: string, method: string, body?: unknown) => {
+  const response = await fetch(`/api/mcp${path}`, {
+    method,
+    headers: { "Content-Type": "application/json" },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  if (!response.ok) throw new Error(`MCP storage: ${response.status}`);
+  return response;
+};
+
+export const createMcpStorage = (userId: string) =>
+  McpCustomStorage({
+    scopeId: `user:${userId}`,
+    loadCustomServers: async (): Promise<MCPCustomServerRecord[]> =>
+      (await request("/servers", "GET")).json(),
+    saveCustomServers: async (records) => {
+      await request("/servers", "PUT", records);
+    },
+    loadAuthState: async (serverId): Promise<MCPPersistedAuthState | null> =>
+      (await request(`/auth/${encodeURIComponent(serverId)}`, "GET")).json(),
+    saveAuthState: async (serverId, state) => {
+      await request(`/auth/${encodeURIComponent(serverId)}`, "PUT", state);
+    },
+    clearAuthState: async (serverId) => {
+      await request(`/auth/${encodeURIComponent(serverId)}`, "DELETE");
+    },
+  });
 ```
 
-`icon` is optional. `connectionTimeout` overrides the manager timeout for this server. `cache.defaultTtlMs` configures response caching. `elicitation: false` stops the client from advertising form elicitation to this server. The same `connectionTimeout`, `cache`, and `elicitation` options are accepted by `aui.mcp.addCustomServer`.
+- Answer `null` with status 200 when no auth state exists. A failed load puts the server into the `error` state.
+- Custom server records can contain bearer tokens that users typed in, so protect both kinds of data.
+- Store each object as it is. Credentials carry the `serverUrl` they belong to, and without that field they are never used.
+- If `loadCustomServers` fails, the manager keeps new servers in memory and does not save them, so that it cannot overwrite a list it never saw. Remount to retry.
+- The client runs in the page, so it always holds the tokens it uses in memory. Server storage protects them at rest, not from a script running in the page.
 
-## Manager configuration
+## Switching users
 
-The manager defaults to `McpLocalStorage()`, `${window.location.origin}/mcp/callback`, and `autoConnect: true`. Auto connect reconnects a server at mount when usable auth state is persisted. `connectionTimeout` is opt in and bounds the full connection readiness path, including `listTools()`.
+`scopeId` names whose data the storage holds. When it changes, the manager drops the old servers, loads the new ones and reconnects, so a per-user `scopeId` as above handles an account switch:
 
-```tsx
+```tsx title="app/mcp-provider.tsx"
 "use client";
 
-import type { ReactNode } from "react";
 import { AuiConfig, AuiProvider, useAui } from "@assistant-ui/react";
 import { McpManagerResource } from "@assistant-ui/react-mcp";
+import { useMemo, type ReactNode } from "react";
+import { createMcpStorage } from "./mcp-storage";
 
-export function McpProviders({ children }: { children: ReactNode }) {
+export function McpProvider({
+  userId,
+  children,
+}: {
+  userId: string;
+  children: ReactNode;
+}) {
+  const storage = useMemo(() => createMcpStorage(userId), [userId]);
   const aui = useAui();
-  const config = AuiConfig({
-    mcp: McpManagerResource({
-      connectors,
-      oauthRedirectUri: `${window.location.origin}/auth/mcp`,
-      autoConnect: true,
-      connectionTimeout: 15_000,
-    }),
-  });
+  const config = AuiConfig({ mcp: McpManagerResource({ storage }) });
 
   return (
     <AuiProvider extends={aui} config={config}>
@@ -68,118 +125,82 @@ export function McpProviders({ children }: { children: ReactNode }) {
 }
 ```
 
-When a chat runtime already supplies `modelContext`, connected MCP tools register into it. Otherwise the manager provides a minimal `modelContext`, so direct calls remain available.
+Without a `scopeId`, replacing the storage keeps the previous user's servers loaded, and the next change writes them into the new storage. `McpLocalStorage` derives its scope from `keyPrefix`, so on a shared machine give each user a prefix.
 
-## Storage and scope identity
+## State
 
-All persisted data uses one `MCPStorage`: custom server records, OAuth tokens, callback state, PKCE verifiers, and DCR client data. The built in choices are `McpLocalStorage()`, `McpMemoryStorage()`, and `McpCustomStorage(...)`.
+Read with `useAuiState` from `@assistant-ui/react`.
 
-| Storage | Use | Scope identity |
-|---|---|---|
-| `McpLocalStorage()` | Browser default using the `aui-mcp:` key prefix | Derives a scope for the shared `window.localStorage` backing store |
-| `McpMemoryStorage()` | SSR or tests without `localStorage` | Every instance has a distinct scope |
-| `McpCustomStorage(...)` | Application owned persistence | Set `scopeId` to the stable identity of the backing data |
+| Selector | Value |
+| --- | --- |
+| `s.mcp.isHydrated` | Custom servers have been loaded |
+| `s.mcp.servers`, `s.mcp.connectors`, `s.mcp.customServers` | All servers, the presets, the added ones |
+| `s.mcpServer.connectionState` | `disconnected`, `authRequired`, `authPending`, `connecting`, `connected` or `error` |
+| `s.mcpServer.lastError` | `{ message }` or `null` |
+| `s.mcpServer.tools` | `{ name, description, inputSchema }[]` with the server's own names |
+| `s.mcpServer.authorizationUrl` | The sign-in address, while one is waiting |
 
-`McpLocalStorage({ keyPrefix, storage, scopeId })` customizes the key namespace, backing Web Storage object, and identity. Supply `scopeId` whenever you replace the backing `storage`. A custom storage implements the complete async contract:
+`s.mcpServer` exists only below a server scope: inside `McpManagerPrimitive.Connectors` or `CustomServers`, or below `<McpServerByIdProvider id="issues">`.
 
-```tsx
-import { AuiConfig } from "@assistant-ui/react";
-import { McpCustomStorage, McpManagerResource } from "@assistant-ui/react-mcp";
+## Methods
 
-const config = AuiConfig({
-  mcp: McpManagerResource({
-    connectors,
-    storage: McpCustomStorage({
-      scopeId: "api:/api/mcp",
-      loadCustomServers: async () => fetch("/api/mcp/servers").then((response) => response.json()),
-      saveCustomServers: async (records) => {
-        await fetch("/api/mcp/servers", {
-          method: "PUT",
-          body: JSON.stringify(records),
-        });
-      },
-      loadAuthState: async (id) => {
-        const response = await fetch(`/api/mcp/auth/${id}`);
-        return response.ok ? response.json() : null;
-      },
-      saveAuthState: async (id, state) => {
-        await fetch(`/api/mcp/auth/${id}`, {
-          method: "PUT",
-          body: JSON.stringify(state),
-        });
-      },
-      clearAuthState: async (id) => {
-        await fetch(`/api/mcp/auth/${id}`, { method: "DELETE" });
-      },
-    }),
-  }),
-});
-```
+Get them from `useAui()` and call them in event handlers.
 
-Two storages with the same `scopeId` must read and write the same data. Bearer and OAuth connections key on that identity, so moving to a different scope reconnects and rebinds the OAuth provider. Without `scopeId`, a storage replacement never reconnects, and a rebuilt object can clear auth state without waiting for prior queued writes.
+| Call | Effect |
+| --- | --- |
+| `aui.mcp.addCustomServer({ name, url, auth })` | Adds and saves a server, and resolves to its id |
+| `aui.mcp.removeServer(id)` | Removes a custom server and its credentials. Throws for a connector |
+| `aui.mcp.server({ id })` | The methods of one server, below |
+| `.connect()`, `.disconnect()` | Opens or closes the connection |
+| `.callTool(name, args)` | Calls a tool by its original name, without asking the user |
+| `.listResources({ cursor })`, `.readResource(uri)` | Raw MCP results, typed `unknown` |
 
-Treat storage as fixed for the manager lifetime. Custom servers load once at mount and are not reloaded after a storage change, so swapping storage retains records from the old store and writes them into the new one. When the backing identity changes, such as a user change, remount the manager. `McpLocalStorage` stores tokens as plain text, so production apps should use a server endpoint backed by HTTP only cookies through `McpCustomStorage`.
+`addCustomServer` resolves when `aui.mcp.server({ id })` can find the new server. Servers with `none` or a `bearer` token connect by themselves. For OAuth the user presses connect.
 
-## State, methods, and resources
+`addCustomServer` does not validate the address. The add form does, so check the URL yourself when you skip the form.
 
-Read reactive manager state from `s.mcp`. `s.mcpServer` requires an `McpServerByIdProvider` or one of the manager iteration primitives. Keep selectors primitive or referentially stable.
+## Reading resources
 
-```tsx
+```tsx title="components/resource-list.tsx"
+"use client";
+
 import { useAui } from "@assistant-ui/react";
-import { useAuiState } from "@assistant-ui/store";
+import { useState } from "react";
 
-export function ServerActions() {
-  const isHydrated = useAuiState((state) => state.mcp.isHydrated);
-  const connectionState = useAuiState((state) => state.mcpServer.connectionState);
-  const tools = useAuiState((state) => state.mcpServer.tools);
+type Resource = { uri: string; name: string };
+type ResourcePage = { resources: Resource[]; nextCursor?: string };
+
+export function ResourceList({ serverId }: { serverId: string }) {
   const aui = useAui();
+  const [resources, setResources] = useState<Resource[]>([]);
 
-  async function addAndConnect() {
-    const id = await aui.mcp.addCustomServer({
-      name: "My server",
-      url: "https://mcp.example.com",
-      auth: { type: "bearer", token: "token" },
-      connectionTimeout: 10_000,
-    });
-    await aui.mcp.server({ id }).connect();
-  }
-
-  return <button onClick={() => void addAndConnect()}>{isHydrated && connectionState === "connected" ? tools.length : "Connect"}</button>;
-}
-```
-
-`aui.mcp.getState()` returns the manager state. Resolve a server with `server({ id })`, `server({ kind, index })`, `connector({ index })`, or `customServer({ index })`. A server exposes `connect`, `disconnect`, `remove`, `callTool`, `listResources`, `readResource`, `completeAuth`, and `answerElicitation`. Call these from an event handler, never while rendering.
-
-`listResources` returns the raw MCP response and is paginated. Preserve the returned cursor until it is absent before selecting a resource to read.
-
-```tsx
-import { useAui } from "@assistant-ui/react";
-
-type ResourcePage = {
-  resources: Array<{ uri: string; name?: string }>;
-  nextCursor?: string;
-};
-
-export function ResourcePreview({ id }: { id: string }) {
-  const aui = useAui();
-
-  async function loadResources() {
-    const server = aui.mcp.server({ id });
-    const resources: ResourcePage["resources"] = [];
-    let nextCursor: string | undefined;
-
+  const load = async () => {
+    const server = aui.mcp.server({ id: serverId });
+    const all: Resource[] = [];
+    let cursor: string | undefined;
     do {
-      const page = (await (nextCursor === undefined
-        ? server.listResources()
-        : server.listResources({ cursor: nextCursor }))) as ResourcePage;
-      resources.push(...page.resources);
-      nextCursor = page.nextCursor;
-    } while (nextCursor !== undefined);
+      const page = (await server.listResources(
+        cursor ? { cursor } : undefined,
+      )) as ResourcePage;
+      all.push(...page.resources);
+      cursor = page.nextCursor;
+    } while (cursor);
+    setResources(all);
+  };
 
-    const first = resources[0];
-    return first ? server.readResource(first.uri) : null;
-  }
-
-  return <button onClick={() => void loadResources()}>Load resources</button>;
+  return (
+    <div>
+      <button type="button" onClick={() => void load()}>
+        Load resources
+      </button>
+      <ul>
+        {resources.map((resource) => (
+          <li key={resource.uri}>{resource.name}</li>
+        ))}
+      </ul>
+    </div>
+  );
 }
 ```
+
+`listResources` and `readResource` throw while the server is not `connected`.
