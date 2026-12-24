@@ -1,101 +1,130 @@
 # Syntax highlighting
 
-`markdown-text` renders fenced code with a language label and a copy control, but its default `SyntaxHighlighter` renders plain code. Choose one installed renderer and register it in the markdown element's component map.
+`MarkdownText` shows fenced code as plain text until a `SyntaxHighlighter` is registered.
 
-## Choose a renderer
+| Element | Choose it when |
+| --- | --- |
+| `shiki-highlighter` | Default. Loads each language on demand, follows light and dark mode, and waits for the message to finish before it highlights |
+| `syntax-highlighter` | The project already uses `react-syntax-highlighter` (Prism), or code should be colored while it streams |
 
-Use `shiki-highlighter` for the runtime-aware default. Its `.aui` wrapper reads the active message part status, leaves code plain while the part is running, then tokenizes after the code settles. This avoids paying for Shiki tokenization repeatedly while a fence grows.
-
-Use `syntax-highlighter` when the app already uses `react-syntax-highlighter`. It is Prism based, renders light and dark Coldark variants together, and switches themes with CSS instead of re-tokenizing. It does not defer tokenization based on message status.
-
-## Install Shiki
+## Shiki
 
 ```bash
-npx assistant-ui@latest add shiki-highlighter
+npx shadcn@latest add @assistant-ui/shiki-highlighter
 ```
 
-The runtime-aware file uses the `.aui` suffix. Add it to the installed `markdown-text` component's default map.
+Register it in the copied `markdown-text.tsx`, so the styled `Thread` picks it up too:
 
-```tsx
+```tsx title="components/assistant-ui/elements/markdown-text.tsx"
+import { memoizeMarkdownComponents } from "@assistant-ui/react-markdown";
 import { SyntaxHighlighter } from "@/components/assistant-ui/elements/shiki-highlighter.aui";
 
 const defaultComponents = memoizeMarkdownComponents({
   SyntaxHighlighter,
+  // keep the entries that are already in the file
 });
 ```
 
-While the message part runs, Shiki renders trimmed plain code in the same frame. Once the part is complete, it tokenizes with its default light and dark themes. The element's `delay` defaults to `150` milliseconds, which lets a smooth text reveal drain before the highlighter starts. Pass `delay={0}` only when immediate post-stream highlighting matters more than avoiding the final extra pass.
+Or pass it from outside, with a map defined at module level: `<MarkdownText components={highlighting} />`.
 
-The standalone form accepts `code`, `language`, and `streaming`; it is for code that comes from application state instead of a message part.
+Import from `shiki-highlighter.aui`. That version reads the message part and shows plain code in the same frame until the part is complete, so nothing is highlighted twice and nothing jumps.
+
+To change a setting, wrap it:
+
+```tsx title="components/highlighter.tsx"
+"use client";
+
+import type { SyntaxHighlighterProps } from "@assistant-ui/react-markdown";
+import { SyntaxHighlighter } from "@/components/assistant-ui/elements/shiki-highlighter.aui";
+
+export function Highlighter({ code, language }: SyntaxHighlighterProps) {
+  return (
+    <SyntaxHighlighter
+      code={code}
+      language={language}
+      theme={{ light: "vitesse-light", dark: "vitesse-dark" }}
+    />
+  );
+}
+```
+
+- Themes default to GitHub light and dark. The colors use CSS `light-dark()`, so they follow the `color-scheme` property. If dark mode is a class, set `color-scheme: dark` on it, or code keeps its light colors.
+- `delay` (150 ms) is the pause after the last change. It covers the smooth reveal, which ends slightly after the part does.
+- `engine` is `"javascript"` by default and works under a Content Security Policy without `wasm-unsafe-eval`. Use `"oniguruma"` for a grammar that the JavaScript engine renders wrongly.
+- `highlightLines={[2, 5]}` adds the class `highlighted` to those lines.
+
+## Prism
+
+```bash
+npx shadcn@latest add @assistant-ui/syntax-highlighter
+```
+
+It imports from `@/components/assistant-ui/elements/syntax-highlighter`, without `.aui`, and registers the same way. Only `js`, `jsx`, `ts`, `tsx` and `python` are included; other languages render uncolored. Add them in the copied file:
+
+```tsx title="components/assistant-ui/elements/syntax-highlighter.tsx"
+import { PrismAsyncLight } from "react-syntax-highlighter";
+import bash from "react-syntax-highlighter/dist/esm/languages/prism/bash";
+
+PrismAsyncLight.registerLanguage("bash", bash);
+PrismAsyncLight.registerLanguage("sh", bash);
+```
+
+It renders a light and a dark copy and hides one with Tailwind's `dark:` variant.
+
+To build a different one, `@assistant-ui/react-syntax-highlighter` exports factories such as `makePrismAsyncLightSyntaxHighlighter({ style, customStyle })`. Factories that load every language are in `@assistant-ui/react-syntax-highlighter/full` and make the bundle much larger.
+
+## One language only
+
+`componentsByLanguage` overrides the highlighter or the header for one fence, and leaves the rest alone:
+
+```tsx title="components/csv-markdown.tsx"
+"use client";
+
+import type { SyntaxHighlighterProps } from "@assistant-ui/react-markdown";
+import { MarkdownText } from "@/components/assistant-ui/elements/markdown-text";
+
+function CsvTable({ code }: SyntaxHighlighterProps) {
+  const rows = code.trim().split("\n");
+  return (
+    <table>
+      <tbody>
+        {rows.map((row, index) => (
+          <tr key={index}>
+            {row.split(",").map((cell, column) => (
+              <td key={column}>{cell}</td>
+            ))}
+          </tr>
+        ))}
+      </tbody>
+    </table>
+  );
+}
+
+const componentsByLanguage = { csv: { SyntaxHighlighter: CsvTable } };
+
+export function CsvMarkdown() {
+  return <MarkdownText componentsByLanguage={componentsByLanguage} />;
+}
+```
+
+The key must equal the word after the three backticks, in the same case. While the message streams, `code` is incomplete, so a component like this must cope with half a row or check `s.part.status.type` first.
+
+## Outside a message
+
+For code from your own state, use the version without `.aui` and pass the streaming flag:
 
 ```tsx
 import { SyntaxHighlighter } from "@/components/assistant-ui/elements/shiki-highlighter";
 
-<SyntaxHighlighter language="tsx" code={code} streaming={isStreaming} />;
+export function Snippet({ code, busy }: { code: string; busy: boolean }) {
+  return <SyntaxHighlighter language="tsx" code={code} streaming={busy} />;
+}
 ```
 
-## Install Prism
+## When it does not work
 
-```bash
-npx assistant-ui@latest add syntax-highlighter
-```
+**One language has no colors.** Shiki needs a language it knows and Prism one you registered. A fence without a language is always plain.
 
-The Prism renderer has no `.aui` suffix.
+**Shiki code never gets colors.** The part is still `running`. If your own runtime never marks the message complete, fix that; the highlighter waits for it.
 
-```tsx
-import { SyntaxHighlighter } from "@/components/assistant-ui/elements/syntax-highlighter";
-
-const defaultComponents = memoizeMarkdownComponents({
-  SyntaxHighlighter,
-});
-```
-
-Inside `MarkdownText`, the code-block pipeline supplies `language`, `code`, and `components` automatically. In a standalone render, `components.Pre` and `components.Code` are required because they are the tags Prism mounts into.
-
-```tsx
-import { SyntaxHighlighter } from "@/components/assistant-ui/elements/syntax-highlighter";
-
-<SyntaxHighlighter
-  language="tsx"
-  code="const count = 1;"
-  components={{
-    Pre: (props) => <pre {...props} />,
-    Code: (props) => <code {...props} />,
-  }}
-/>;
-```
-
-The installed Prism element registers `js`, `jsx`, `ts`, `tsx`, and `python` by default. An unregistered language still renders as code, without token colors. Add only the grammars the application needs to its copied component source.
-
-## Override one language
-
-`componentsByLanguage` has priority over the fallback `SyntaxHighlighter` and `CodeHeader`. Keep the ordinary highlighter in the default map, then replace one known language with a specialized renderer.
-
-```tsx
-import { MarkdownTextPrimitive } from "@assistant-ui/react-markdown";
-import { MermaidDiagram } from "@/components/assistant-ui/elements/mermaid-diagram.aui";
-import { SyntaxHighlighter } from "@/components/assistant-ui/elements/shiki-highlighter.aui";
-
-<MarkdownTextPrimitive
-  components={{ SyntaxHighlighter }}
-  componentsByLanguage={{
-    mermaid: { SyntaxHighlighter: MermaidDiagram },
-  }}
-/>;
-```
-
-Use a `CodeHeader` override when a fenced block needs an additional action. Its props are `language`, `code`, and `node`; it renders before the highlighter. Do not use a highlighter for inline code. Inline code follows the normal `code` renderer and can be detected with `useIsMarkdownCodeBlock()`.
-
-## Common failures
-
-**The installed renderer does not resolve**
-
-- `shiki-highlighter` is runtime connected and imports from `shiki-highlighter.aui`. `syntax-highlighter` is a renderer and imports without `.aui`.
-
-**The code fence ignores the specialized renderer**
-
-- The map key is the exact fenced language, such as `mermaid` or `tsx`. A missing or different fence label uses the default `SyntaxHighlighter`.
-
-**Shiki keeps showing plain code**
-
-- The `.aui` renderer intentionally leaves a running message part unhighlighted. Wait for completion, or use its standalone form and pass `streaming={false}` after your own source settles.
+**`SyntaxHighlighter` is ignored.** A rehype plugin such as `rehype-highlight` already turned the code into markup, and that markup is kept. Use one or the other.

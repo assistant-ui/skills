@@ -1,214 +1,335 @@
 # Human in the loop
 
-Three different pauses share the tool-call surface. Pick by who owns the action and what the user is being asked for.
+Three ways a tool UI sends something back to the run. Pick by who owns the work: the user supplies the result (human tool), browser code waits for an answer (`human()`), or the server waits for permission (approval gate).
 
-| Mechanism | The user supplies | Marker | Renderer callback |
-| --- | --- | --- | --- |
-| Human tool | the tool result itself | `execute: humanTool()` | `addResult(result)` |
-| Execution interrupt | an answer the executor asked for mid-run | `human(payload)` inside a frontend `execute` | `resume(payload)` |
-| Approval gate | permission for an action your backend performs | runtime emits `approval` on the part | `respondToApproval(response)` |
+- [Human tools](#human-tools)
+- [Pausing browser code with human()](#pausing-browser-code-with-human)
+- [Approval gates](#approval-gates)
+- [The approval renderer](#the-approval-renderer)
+- [Options and questions](#options-and-questions)
+- [LocalRuntime](#localruntime)
+- [Gotchas](#gotchas)
 
-## Contents
+All examples use the AI SDK runtime. There the chat continues after an answer only when `sendAutomaticallyWhen` returns true, and the three ways need two different predicates. An app that uses both kinds combines them:
 
-- [Human tools](#human-tools) | [Execution interrupts](#execution-interrupts) | [Approval gates](#approval-gates) | [Approval options](#approval-options) | [Approval questions](#approval-questions) | [Cancelled and expired gates](#cancelled-and-expired-gates) | [Wiring the AI SDK v7 gate](#wiring-the-ai-sdk-v7-gate) | [Other runtimes](#other-runtimes)
+```tsx title="app/use-tool-runtime.ts"
+"use client";
+
+import { useChatRuntime } from "@assistant-ui/ai-sdk";
+import {
+  lastAssistantMessageIsCompleteWithApprovalResponses,
+  lastAssistantMessageIsCompleteWithToolCalls,
+} from "ai";
+
+export const useToolRuntime = () =>
+  useChatRuntime({
+    sendAutomaticallyWhen: (options) =>
+      lastAssistantMessageIsCompleteWithToolCalls(options) ||
+      lastAssistantMessageIsCompleteWithApprovalResponses(options),
+  });
+```
+
+Use the first predicate alone for human tools and `human()`, and the second alone for approval gates.
 
 ## Human tools
 
-The agent pauses on the call and the renderer produces the result. Call `addResult` exactly once; the run resumes with that payload.
+The tool has no executor. The renderer collects the input and calls `addResult` once.
 
 ```tsx title="app/toolkit.tsx"
 "use generative";
 
 import { defineToolkit, humanTool } from "@assistant-ui/react";
 import { z } from "zod";
+import { DatePickerToolUI } from "./date-picker-tool-ui";
 
 export default defineToolkit({
   select_date: {
-    description: "Ask the user to select a date.",
+    description: "Ask the user to pick a date.",
     parameters: z.object({ prompt: z.string() }),
     execute: humanTool(),
-    render: ({ args, result, addResult }) => {
-      if (result) return <p>Selected {new Date(result.date).toLocaleDateString()}</p>;
-      return (
-        <div>
-          <p>{args.prompt}</p>
-          <DatePicker onChange={(date) => addResult({ date: date.toISOString() })} />
-        </div>
-      );
-    },
+    render: DatePickerToolUI,
   },
 });
 ```
 
-A human tool declares a `render`; the compiler enforces it. `hitl` and `hitlTool` are deprecated aliases of `humanTool`.
+```tsx title="app/date-picker-tool-ui.tsx"
+"use client";
 
-## Execution interrupts
-
-A frontend executor can ask for input in the middle of its own work. `human(payload)` on the execution context pauses it and surfaces the payload to the renderer as `interrupt.payload`; `resume(value)` sends the answer back and the executor continues.
-
-```tsx
-request_approval: {
-  description: "Request user approval for an action.",
-  parameters: z.object({ action: z.string() }),
-  execute: async ({ action }, { human }) => {
-    "use client";
-    const response = await human({ action });
-    return { approved: response.approved, reason: response.reason };
-  },
-  render: ({ result, interrupt, resume }) => {
-    if (result) return <p>{result.approved ? "Approved" : `Rejected: ${result.reason}`}</p>;
-    if (interrupt) {
-      return (
-        <div>
-          <p>{interrupt.payload.action}</p>
-          <button onClick={() => resume({ approved: true })}>Approve</button>
-          <button onClick={() => resume({ approved: false, reason: "not now" })}>Reject</button>
-        </div>
-      );
-    }
-    return <p>Processing</p>;
-  },
-},
-```
-
-`human()` is not available during server-side execution, and a WebMCP caller cannot answer one either.
-
-## Approval gates
-
-Some runtimes pause on the server and emit an approval request that the client must answer before the tool runs. The gate arrives as `approval` on the tool part, and `respondToApproval` is the only correct way to answer it, because it reads the approval id from the part.
-
-```tsx
 import { useState } from "react";
-import { defineToolkit, type ToolApprovalResponse } from "@assistant-ui/react";
+import type { ToolCallMessagePartComponent } from "@assistant-ui/react";
 
-const toolkit = defineToolkit({
-  deploy: {
-    type: "backend",
-    render: ({ args, approval, respondToApproval, result }) => {
-      const [error, setError] = useState<string | null>(null);
+type Answer = { date: string };
 
-      // A refused response rejects and a bad precondition throws, so try plus
-      // await covers both and the controls stay actionable.
-      const answer = async (response: ToolApprovalResponse) => {
-        setError(null);
-        try {
-          await respondToApproval(response);
-        } catch (failure) {
-          setError(failure instanceof Error ? failure.message : String(failure));
-        }
-      };
+export const DatePickerToolUI: ToolCallMessagePartComponent<
+  { prompt: string },
+  Answer
+> = ({ args, result, isError, status, addResult }) => {
+  const [value, setValue] = useState("");
 
-      if (approval?.approved === undefined && approval?.resolution === undefined) {
-        if (approval?.isAutomatic) return <p>Auto approved by policy</p>;
-        return (
-          <div>
-            <p>Approve deploy to {args.target}?</p>
-            <button onClick={() => void answer({ approved: true })}>Approve</button>
-            <button onClick={() => void answer({ approved: false, reason: "user denied" })}>
-              Deny
-            </button>
-            {error && <p role="alert">{error}</p>}
-          </div>
-        );
-      }
-
-      if (approval?.approved === false) {
-        return <p>Denied{approval.reason ? `: ${approval.reason}` : ""}</p>;
-      }
-      return result === undefined ? <p>Approved, running</p> : <p>Deployed</p>;
-    },
-  },
-});
-```
-
-The three states of `approval.approved`:
-
-- `undefined`: the gate is open and the renderer should ask. This is the only state in which `respondToApproval` is legal.
-- `true`: recorded as allow. The server is producing the result, or has produced one on `result`.
-- `false`: recorded as deny. The runtime records an error result, sets `isError`, and exposes `approval.reason`.
-
-`approval.isAutomatic` is `true` when a server-side policy granted the decision instead of the user, so render a badge rather than buttons. `respondToApproval` resolves once the runtime accepted the response and rejects when it could not be recorded, for example an expired gate or an answer the provider refuses. Await it before disabling the controls, so a refused response leaves the request retryable rather than spending it.
-
-## Approval options
-
-A host can attach decision options to a gate, for example allow once, allow for this session, and always allow. Each option carries a machine readable `kind` of `"allow-once"`, `"allow-always"`, `"reject-once"`, or `"reject-always"`; scope semantics such as session versus global live in the option's `id` and `label`, which only the host interprets.
-
-```ts
-const approval = {
-  id: "a1",
-  options: [
-    { id: "once", kind: "allow-once" },
-    { id: "session", kind: "allow-always", label: "Allow for this session" },
-    {
-      id: "always",
-      kind: "allow-always",
-      label: "Always allow",
-      grants: ["git *"],
-      confirm: true,
-    },
-    { id: "deny", kind: "reject-once" },
-  ],
+  if (isError || status.type === "incomplete") return <p>No date picked</p>;
+  if (result) return <p>Picked {result.date}</p>;
+  return (
+    <form
+      onSubmit={(event) => {
+        event.preventDefault();
+        addResult({ date: value });
+      }}
+    >
+      <label>
+        {args.prompt}
+        <input
+          type="date"
+          required
+          value={value}
+          onChange={(event) => setValue(event.target.value)}
+        />
+      </label>
+      <button type="submit">Confirm</button>
+    </form>
+  );
 };
 ```
 
-Answer with the chosen option and the kind resolves the decision:
+To report that the user declined, pass `new ToolResponse({ result: "The user declined.", isError: true })` from `assistant-stream`. If the user sends a new message instead of answering, the AI SDK runtime closes the call with an error result, which is why the renderer checks `isError`.
 
-```tsx
-await respondToApproval({ optionId: "session" });
-```
+## Pausing browser code with human()
 
-The runtime receives `{ approvalId, approved, optionId, text?, reason? }`, so a host that persists an always-allow decision keys its own store off `optionId`. Persistence is entirely host owned: assistant-ui never stores a decision and never auto-answers a future approval. `grants` lists the patterns the option would persist, so show them before the user commits, and `confirm` opts the option into a confirmation step. An option with a custom `_`-prefixed kind must be answered with an explicit `approved` value, optionally alongside the `optionId` so the choice is still recorded.
+A frontend `execute` can stop and ask. `human(payload)` puts the payload on `interrupt.payload`, and whatever the renderer passes to `resume` becomes the return value.
 
-## Approval questions
+```tsx title="app/toolkit.tsx"
+"use generative";
 
-An approval request can ask for something other than permission. `approval.prompt` carries the question and `approval.display` says how to present it: `"decision"` (the default) for a yes or no gate, `"select"` when the answer is one of `approval.options`, and `"text"` when the user types it. `approval.allowFreeform` accepts a typed answer alongside the options, and `toolApprovalAcceptsText(approval)` reports whether a text affordance belongs on screen.
+import { defineToolkit } from "@assistant-ui/react";
+import { z } from "zod";
+import { taskStore } from "./task-store";
 
-```tsx
-import { toolApprovalAcceptsText } from "@assistant-ui/react";
-
-if (approval && toolApprovalAcceptsText(approval)) {
-  await respondToApproval({ text: "staging" });
-}
-```
-
-The runtime records a free-form answer as `{ approvalId, approved: true, text }`, because answering a question is not refusing it. A `text` response to a request that declares neither `display: "text"` nor `allowFreeform` throws, so a host never receives an answer it has nowhere to record.
-
-An answer on its own resolves only a question. On a decision the approval is the authorization, so a bare `text` throws there and the answer must accompany an explicit decision (`{ approved, text }`) or a chosen option; otherwise a typed note would authorize the call. That is why the default `ToolFallback` shows a text field beside Allow and Deny with no separate submit on a decision, and renders a text field with no Deny control for a question.
-
-## Cancelled and expired gates
-
-An approval that ends without a decision, from a cancelled run or an expired request, is recorded by the host as `approval.resolution` of `"cancelled"` or `"expired"`. That closes the gate without recording a deny, so treat a set `resolution` the same way as a set `approved` and stop rendering the controls.
-
-## Wiring the AI SDK v7 gate
-
-On the server, gate the call with the call-level `toolApproval` option, either a per-tool status or a function of the input.
-
-```ts title="app/api/chat/route.ts"
-const result = streamText({
-  model: openai("gpt-5.6-luna"),
-  messages: await convertToModelMessages(messages),
-  tools: { deploy: deployTool },
-  toolApproval: {
-    deploy: (input) =>
-      input.target === "production" ? "user-approval" : "not-applicable",
+export default defineToolkit({
+  clear_completed_tasks: {
+    description: "Remove every completed task. The UI asks the user first.",
+    parameters: z.object({}),
+    display: "standalone",
+    execute: async (_args, { human }) => {
+      "use client";
+      const count = taskStore.countCompleted();
+      const confirmed = (await human({ count })) === true;
+      return { cleared: confirmed ? taskStore.clearCompleted() : 0 };
+    },
+    render: ({ result, interrupt, resume }) => {
+      if (result) return <p>Cleared {result.cleared} tasks</p>;
+      if (!interrupt) return <p>Checking tasks</p>;
+      const { count } = interrupt.payload as { count: number };
+      return (
+        <div>
+          <p>Remove {count} completed tasks?</p>
+          <button type="button" onClick={() => resume(true)}>
+            Remove
+          </button>
+          <button type="button" onClick={() => resume(false)}>
+            Keep
+          </button>
+        </div>
+      );
+    },
   },
 });
 ```
 
-On the client, let the runtime post the recorded decision back.
+The pause lives in the page's memory, so it does not survive a reload. Use a human tool when the question must. `human()` throws in a server `execute`, and it is not supported by `LocalRuntime` or the data stream runtime.
 
-```tsx
-import { lastAssistantMessageIsCompleteWithApprovalResponses } from "ai";
+## Approval gates
 
-const runtime = useChatRuntime({
-  sendAutomaticallyWhen: lastAssistantMessageIsCompleteWithApprovalResponses,
-});
+The server holds a call to a backend, MCP or route tool until the user decides. Configure it per call with `toolApproval`, keyed by the model-visible tool name. The toolkit entry itself does not change.
+
+```ts title="app/api/chat/route.ts"
+import { openai } from "@ai-sdk/openai";
+import { AISDKToolkit, type FrontendTools } from "@assistant-ui/ai-sdk";
+import {
+  convertToModelMessages,
+  createUIMessageStreamResponse,
+  isStepCount,
+  streamText,
+  toUIMessageStream,
+  type UIMessage,
+} from "ai";
+import toolkit from "../../toolkit";
+
+const aiToolkit = new AISDKToolkit({ toolkit });
+
+export async function POST(req: Request) {
+  const approvalSecret = process.env.TOOL_APPROVAL_SECRET;
+  if (!approvalSecret) {
+    return Response.json(
+      { error: "TOOL_APPROVAL_SECRET is not set" },
+      { status: 500 },
+    );
+  }
+
+  const { messages, tools }: { messages: UIMessage[]; tools?: FrontendTools } =
+    await req.json();
+
+  const aiSDKTools = await aiToolkit.tools({ frontend: tools ?? {} });
+
+  const result = streamText({
+    model: openai("gpt-6-luna"),
+    messages: await convertToModelMessages(messages, { tools: aiSDKTools }),
+    tools: aiSDKTools,
+    toolApproval: {
+      deploy: (input) =>
+        input.target === "production"
+          ? { type: "user-approval", reason: "This changes the live site." }
+          : "not-applicable",
+    },
+    experimental_toolApprovalSecret: approvalSecret,
+    stopWhen: isStepCount(10),
+    abortSignal: req.signal,
+  });
+
+  return createUIMessageStreamResponse({
+    stream: toUIMessageStream({ stream: result.stream }),
+  });
+}
 ```
 
-MCP tools execute on the server, so gate them the same way, keyed by the model-visible name including any `prefix`.
+What happens: the model calls `deploy`, the stream ends with an approval request, and the renderer shows it. The answer goes into the message, `lastAssistantMessageIsCompleteWithApprovalResponses` posts the thread again, and the route runs the approved call before the model continues. The second request must build the same tool and the same secret.
 
-## Other runtimes
+- A value in `toolApproval` is a status or a function of the tool's input. The statuses are `"user-approval"`, `"approved"`, `"denied"` and `"not-applicable"`, each also as `{ type, reason }`. To decide for many tools at once, pass one function that receives `{ toolCall }`.
+- The `reason` of a `user-approval` reaches the renderer as `approval.prompt`. Other request text does not travel on this channel.
+- Always set `experimental_toolApprovalSecret`, a random string of 32 or more characters that is the same on every instance. The answer comes back in history that the client posts, so without the signature a client can approve a call the server never asked about. Use `ai` 7.0.178 or later.
+- The signature does not stop a replay. Make side effects idempotent, for example by keying them on `toolCallId`.
 
-Approval gates require a runtime that implements them. The AI SDK v7 runtime emits boolean gates for `toolApproval`-gated tools. `LocalRuntime` supports gates your `ChatModelAdapter` emits: emit `approval: { id }` in the pending state and end the run with `status: { type: "requires-action", reason: "tool-calls" }`; a deny synthesizes an error result while an allow leaves the result to your adapter. Its `unstable_humanToolNames` option covers the other case, where the user supplies the result through `addResult`. The Eve runtime projects its input requests onto the question fields, and the AG-UI runtime admits only gates it can answer with a decision.
+## The approval renderer
 
-For prebuilt UI, the `ToolFallback` element renders declared options and the confirmation step automatically, and the standalone `approval-card` and `permission-grant` elements cover a richer capability prompt. See the [elements skill](../../elements/SKILL.md).
+`ToolFallback` already renders every request in this file, so a gated tool without a `render` or `renderText` needs no code. A tool that has one replaces that card, buttons included: handle `approval` in it, or return `<ToolFallback {...props} />` while a request is open. Write a renderer when the user should see more than the arguments:
+
+```tsx title="app/deploy-tool-ui.tsx"
+"use client";
+
+import { useState } from "react";
+import type {
+  ToolApprovalResponse,
+  ToolCallMessagePartComponent,
+} from "@assistant-ui/react";
+
+export const DeployToolUI: ToolCallMessagePartComponent<
+  { target: string },
+  { url: string }
+> = ({ args, approval, respondToApproval, result, isError }) => {
+  const [pending, setPending] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const answer = async (response: ToolApprovalResponse) => {
+    setPending(true);
+    setError(null);
+    try {
+      await respondToApproval(response);
+    } catch (failure) {
+      setError(failure instanceof Error ? failure.message : String(failure));
+      setPending(false);
+    }
+  };
+
+  if (approval?.resolution) return <p>Request {approval.resolution}</p>;
+  if (approval && approval.approved === undefined) {
+    return (
+      <div>
+        <p>Deploy to {args.target}?</p>
+        {approval.prompt && <p>{approval.prompt}</p>}
+        <button
+          type="button"
+          disabled={pending}
+          onClick={() => void answer({ approved: true })}
+        >
+          Allow
+        </button>
+        <button
+          type="button"
+          disabled={pending}
+          onClick={() => void answer({ approved: false, reason: "Not now" })}
+        >
+          Deny
+        </button>
+        {error && <p role="alert">{error}</p>}
+      </div>
+    );
+  }
+  if (approval?.approved === false) return <p>Denied</p>;
+  if (isError) return <p>The deploy failed</p>;
+  return result ? <a href={result.url}>Deployed</a> : <p>Deploying</p>;
+};
+```
+
+| Field on `approval` | Meaning |
+| --- | --- |
+| `approved` | `undefined` while open, then `true` or `false`. `false` comes with `isError` and an error `result` |
+| `resolution` | `"cancelled"` or `"expired"`: closed without a decision |
+| `isAutomatic` | A server policy decided, not the user. Show a note, not buttons |
+| `prompt`, `reason` | The text of the request, and the reason given with the decision |
+| `display`, `options`, `allowFreeform`, `dismissible`, `questions` | The shape of a richer request, below |
+| `optionId`, `text`, `answers` | What the user chose, for the receipt |
+
+`respondToApproval` is only legal while `approved` and `resolution` are both `undefined`. It throws when no request is open and rejects when the runtime could not record the answer, so use `try` with `await` and enable the controls again.
+
+Set `display: "standalone"` on the toolkit entry so the card is not inside the tool group.
+
+## Options and questions
+
+A host can offer choices ("Allow for this session") or ask a question. `approval.display` says which answer fits:
+
+| `display` | Answer with |
+| --- | --- |
+| absent or `"decision"` | `{ approved }`, or `{ optionId }` when `options` exist. `text` may only accompany one of them |
+| `"select"` | `{ optionId }`, or `{ text }` when `allowFreeform` is set |
+| `"text"` | `{ text }` |
+| `"questions"` | `{ answers: { [questionId]: { optionIds, text } } }` with every question answered |
+
+- An option's `kind` decides the outcome: `allow-once` and `allow-always` approve, `reject-once` and `reject-always` deny. An option of any other kind needs an explicit value: `{ optionId, approved: true }`. An explicit value also overrides the kind.
+- The runtime throws for an unknown option, for text the request does not accept, and for incomplete `answers`. It does not check the rest, so the host has to validate an answer before it acts on it.
+- `toolApprovalAcceptsText(approval)` tells you whether to show a text field.
+- Offer a way to refuse a question only when `dismissible` is set. The answer is then `{ approved: false }`.
+- assistant-ui never stores an "always allow". The host keys its own store on `optionId`.
+
+On the AI SDK runtime these fields are dropped unless you pass `onRespondToToolApproval`, because the built-in answer carries only `approved` and `reason`. With the handler you own the answer, which no longer goes through `sendAutomaticallyWhen`:
+
+```tsx title="app/use-host-approvals.ts"
+"use client";
+
+import { useChatRuntime } from "@assistant-ui/ai-sdk";
+import { lastAssistantMessageIsCompleteWithApprovalResponses } from "ai";
+
+export const useHostApprovals = () =>
+  useChatRuntime({
+    // Still sends the answers handed to respondViaAISDK.
+    sendAutomaticallyWhen: lastAssistantMessageIsCompleteWithApprovalResponses,
+    onRespondToToolApproval: async (
+      response,
+      { toolCallId, toolName, respondViaAISDK },
+    ) => {
+      if (toolName !== "choose_target") return respondViaAISDK();
+      const res = await fetch("/api/resume", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ toolCallId, ...response }),
+      });
+      if (!res.ok) throw new Error(`Resume failed with ${res.status}`);
+    },
+  });
+```
+
+The runtime does not read the resumed run by itself. Bring it back into the chat once the endpoint has accepted the answer, for example with `resumeStream()` from `useAISDKChat()`, and let the endpoint refuse a second resume.
+
+The route streams the request shape in the `approvalDescriptor` field of a `tool-approval-request` chunk. The [AI SDK page](https://www.assistant-ui.com/docs/runtimes/ai-sdk/v7) has that half. The Eve, OpenCode and Pi runtimes send these shapes and route the answers themselves.
+
+## LocalRuntime
+
+- List your human tools in `unstable_humanToolNames`, and end the run in your adapter with `status: { type: "requires-action", reason: "tool-calls" }`.
+- An approval gate is a tool-call part with `approval: { id }` and the same status. When the user decides, the runtime calls your adapter again. After an allow, performing the action is the adapter's job.
+
+The full adapter is on the [LocalRuntime page](https://www.assistant-ui.com/docs/runtimes/custom/local-runtime).
+
+## Gotchas
+
+- **The user answers and nothing happens.** The predicate for the other kind of answer is configured, or none.
+- **`Tool call has no pending approval`.** The request was already answered or closed. Render from `approval`, not from local state.
+- **An approved call never runs.** The second request did not register the tool, or `TOOL_APPROVAL_SECRET` differs between instances.
+- **The card shows Allow and Deny before there is a request.** `approval` is missing while arguments stream. Test `approval && approval.approved === undefined`.
+- **Buttons do nothing in a sub-agent transcript.** Readonly threads cannot answer. Read `useAuiState((s) => s.thread.capabilities.answerToolCall)` and hide the controls when it is `false`.

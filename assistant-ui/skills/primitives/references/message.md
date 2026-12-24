@@ -1,188 +1,188 @@
-# MessagePrimitive
+# Message content
 
-Renders a single message: its content parts, attachments, quote, hover state, and error display. `Root` renders a `<div>` that provides message context and tracks hover (consumed by `ActionBarPrimitive` for auto hide, no extra wiring needed).
+`MessagePrimitive.Parts` turns a message's content parts into UI. Use it when parts render one by one, and `MessagePrimitive.GroupedParts` when neighbouring parts share a wrapper ([part-grouping](./part-grouping.md)). Both hand your function the same `part`.
 
-## Parts
+## Contents
 
-| Part | Renders | Notes |
-|------|---------|-------|
-| `.Root` | `<div>` | Message container; sets `data-message-id`, tracks hover. |
-| `.Parts` | list | The canonical parts renderer. `.Content` is a deprecated alias. |
-| `.PartByIndex` | one part | `index` plus `components={{ Text, Image, ... }}`. |
-| `.GroupedParts` | list | Adjacent grouping (chain of thought, tool groups). See [part-grouping.md](./part-grouping.md). |
-| `.Unstable_PartsGrouped` / `.Unstable_PartsGroupedByParentId` | list | Non adjacent grouping, unstable. See [part-grouping.md](./part-grouping.md). |
-| `.Attachments` | list | User message attachments, read only. Children render function `{ attachment }`. |
-| `.AttachmentByIndex` | one attachment | `index` plus `components={{ Attachment }}`. |
-| `.Quote` | conditional | Renders quote metadata when the message carries one. Place above `.Parts`. |
-| `.Error` | conditional | Renders children only when the message has an error. |
-| `.GenerativeUI` | generative UI | Renders the message's generative UI parts. |
-| `.If` | conditional | Deprecated. Use `AuiIf`. |
+- [Part types](#part-types)
+- [A full renderer](#a-full-renderer)
+- [How tool and data UIs resolve](#how-tool-and-data-uis-resolve)
+- [The components map](#the-components-map)
+- [Text and smoothing](#text-and-smoothing)
+- [Loading and empty answers](#loading-and-empty-answers)
+- [Errors](#errors)
+- [Keeping part state while streaming](#keeping-part-state-while-streaming)
 
 ## Part types
 
-Which bucket a part falls into decides how it grows over time.
+| `part.type` | Fields you render | Without a renderer |
+| --- | --- | --- |
+| `text` | `text` | `Parts` without children renders a `<p>` |
+| `reasoning` | `text`, `unstable_redacted` | nothing |
+| `image` | `image` (URL or data URL), `filename` | `Parts` without children renders an `<img>` |
+| `file` | `data`, `mimeType`, `filename`, `sourceType` | nothing |
+| `source` | `sourceType`: `"url"` has `url` and `title`, `"document"` has `title` and `mediaType` | nothing |
+| `tool-call` | `toolName`, `args`, `result`, `status`, `toolUI` | the registered tool UI |
+| `data` | `name`, `data`, `dataRendererUI` | the registered data renderer |
+| `generative-ui` | `spec` | nothing |
 
-| Kind | Parts | Grows by |
-|------|-------|----------|
-| Modality | `text`, `image`, `file` | Never. `file` carries every non image binary modality through its `mimeType`; the payload is inline base64 or a URL. |
-| Provider channel | `reasoning`, `source`, `tool-call`, `generative-ui` | Never. Each mirrors a channel the model already emits. |
-| Extensibility | `data` | Freely, routed by `name`. This is the growth path for anything app level. |
+Audio, video and PDFs are `file` parts; branch on `mimeType`. A file's `data` can be base64, a data URL, an `http(s)` URL, or a storage id when `sourceType` is `"id"`, so do not put it straight into `href`. The installed `file` element exports `getFileHref(data, mimeType, sourceType)` for that. Anything specific to your app travels as a `data` part with its own `name`.
 
-`Unstable_AudioMessagePart` and the `Unstable_Audio` slot are deprecated: send audio as a `file` part with an `audio/*` mime type and a filename instead. Adapter coverage for the `file` path is uneven, check your runtime's converter before relying on it.
+## A full renderer
 
-## Tool and data resolution
+```tsx title="components/assistant-parts.tsx"
+"use client";
 
-Inside the `children` render function, tool call and data parts expose resolved UI helpers directly:
+import { MessagePrimitive } from "@assistant-ui/react";
+import { File } from "@/components/assistant-ui/elements/file";
+import { Image } from "@/components/assistant-ui/elements/image";
+import { MarkdownText } from "@/components/assistant-ui/elements/markdown-text";
+import { Reasoning } from "@/components/assistant-ui/elements/reasoning.aui";
+import { Sources } from "@/components/assistant-ui/elements/sources.aui";
+import { ToolFallback } from "@/components/assistant-ui/elements/tool-fallback.aui";
 
-```tsx
-<MessagePrimitive.Parts>
-  {({ part }) => {
-    if (part.type === "tool-call") return part.toolUI ?? <ToolFallback {...part} />;
-    if (part.type === "data") return part.dataRendererUI ?? null;
-    return null;
-  }}
-</MessagePrimitive.Parts>
-```
-
-`part.toolUI` and `part.dataRendererUI` resolve in this order: an inline `tools.Override` (deprecated `components` prop) wins over everything; then a toolkit's globally registered `render` (see [tools](../../tools/SKILL.md)); then a per `.Parts` `tools.by_name[toolName]` inline override; then `tools.Fallback`. Returning `null` from your `children` function still lets a registered UI render; return `<></>` to suppress it outright.
-
-## MessagePartPrimitive
-
-Inside a custom part component, these sub primitives read the current part's content:
-
-| Part | Renders | Notes |
-|------|---------|-------|
-| `.Text` | text | `smooth` prop for a token by token reveal; `[data-status]` is `"running"`, `"complete"`, or `"incomplete"`. |
-| `.Image` | `<img>` | Renders the current image part. |
-| `.InProgress` | conditional | Renders children only while the current part is still streaming. |
-| `.Messages` | nested list | Renders a nested message list carried by the current part (parts that embed sub messages, for example multi agent output). |
-
-```tsx
-function MyText() {
+export function AssistantParts() {
   return (
-    <p className="whitespace-pre-wrap">
-      <MessagePartPrimitive.Text />
-      <MessagePartPrimitive.InProgress>
-        <span className="animate-pulse">▊</span>
-      </MessagePartPrimitive.InProgress>
-    </p>
+    <MessagePrimitive.Parts>
+      {({ part }) => {
+        switch (part.type) {
+          case "text":
+            return <MarkdownText />;
+          case "reasoning":
+            return <Reasoning {...part} />;
+          case "tool-call":
+            return part.toolUI ?? <ToolFallback {...part} />;
+          case "data":
+            return part.dataRendererUI;
+          case "source":
+            return <Sources {...part} />;
+          case "file":
+            return <File {...part} />;
+          case "image":
+            return <Image {...part} />;
+          default:
+            return null;
+        }
+      }}
+    </MessagePrimitive.Parts>
   );
 }
 ```
 
-## Attachments
+The elements come from `npx shadcn@latest add @assistant-ui/markdown-text @assistant-ui/reasoning @assistant-ui/tool-fallback @assistant-ui/sources @assistant-ui/file @assistant-ui/image`. Renderers that read the part from context, such as `MarkdownText`, take no text prop.
 
-`MessagePrimitive.Attachments` renders sent, read only attachments (composer side pending attachments are a different iterator: `ComposerPrimitive.Attachments`, see [composer-input.md](./composer-input.md)). `AttachmentPrimitive.Remove` throws `"Message attachments cannot be removed"` here; only render it inside a composer.
+For a part renderer of your own, read the part with `useAuiState` and return `null` from the selector when the type does not match. Never throw inside a selector.
+
+## How tool and data UIs resolve
+
+`part.toolUI` is the UI registered for `part.toolName` in a toolkit, or `null`. `part.dataRendererUI` is the same for a data part's `name`. Returning `null` from your function renders the registered UI anyway, so these two differ:
+
+| You return | Tool call or data part shows |
+| --- | --- |
+| `null` | the registered UI, if there is one |
+| `<></>` | nothing |
+
+Register tool UIs in a toolkit rather than switching on `toolName` here ([tools](../../tools/SKILL.md)).
+
+A tool-call `part` also carries the actions a custom UI needs: `addResult`, `resume` and `respondToApproval`.
+
+## The components map
+
+`<MessagePrimitive.Parts components={...} />` is the other form: one component per part type. Pick it when each type has a fixed component and no per-part logic, and pick the render function otherwise. The two cannot be combined.
 
 ```tsx
-<MessagePrimitive.Attachments>
-  {({ attachment }) => {
-    if (attachment.type === "image") {
-      const imageSrc = attachment.content?.find((p) => p.type === "image")?.image;
-      return imageSrc ? <img src={imageSrc} alt={attachment.name} className="max-w-xs rounded-lg" /> : null;
-    }
-    return <div className="rounded-lg border p-2 text-sm">{attachment.name}</div>;
-  }}
-</MessagePrimitive.Attachments>
-```
+import { MessagePrimitive } from "@assistant-ui/react";
+import { MarkdownText } from "@/components/assistant-ui/elements/markdown-text";
+import { ToolFallback } from "@/components/assistant-ui/elements/tool-fallback.aui";
 
-## Patterns
+const components = {
+  Text: MarkdownText,
+  tools: { Fallback: ToolFallback },
+};
 
-### Custom text rendering
-
-```tsx
-function MarkdownText() {
-  return (
-    <div className="prose prose-sm">
-      <MessagePartPrimitive.Text />
-    </div>
-  );
+export function MappedParts() {
+  return <MessagePrimitive.Parts components={components} />;
 }
-
-<MessagePrimitive.Parts>
-  {({ part }) => (part.type === "text" ? <MarkdownText /> : null)}
-</MessagePrimitive.Parts>
 ```
 
-### Tool UI with by_name (deprecated components prop)
+Keys: `Text`, `Reasoning`, `Image`, `File`, `Source`, `Quote`, `Empty`, `tools` (`by_name` and `Fallback`, or `Override`), `data` (`by_name`, `Fallback`) and `generativeUI` (`components`, `Fallback`). A tool call goes to `tools.Override`, else the toolkit's UI, else `tools.by_name`, else the MCP app renderer, else `tools.Fallback`. A registered toolkit UI therefore wins over `by_name`.
+
+Define the map outside the component. A new inline component type on each render remounts every part.
+
+`generative-ui` parts need an allowlist of components, passed as `generativeUI.components` here or to `<MessagePrimitive.GenerativeUI components={...} />` in a render function. An unknown component name throws unless you give a `Fallback`. See [generative-ui](../../generative-ui/SKILL.md).
+
+## Text and smoothing
+
+`MessagePartPrimitive.Text` renders a `span` with `data-status` and reveals streamed text smoothly. It renders plain text, so add `whitespace-pre-wrap` or use [markdown](../../markdown/SKILL.md). Tune or disable the reveal with `smooth`:
 
 ```tsx
-<MessagePrimitive.Parts
-  components={{
-    tools: {
-      by_name: {
-        get_weather: ({ result }) => (
-          <div className="rounded-lg border p-3">
-            <p className="font-medium">Weather</p>
-            <p>{result?.temperature}°F, {result?.condition}</p>
-          </div>
-        ),
-      },
-      Fallback: ({ toolName, status }) => (
-        <div className="text-muted-foreground text-sm">
-          {status.type === "running" ? `Running ${toolName}...` : `${toolName} completed`}
-        </div>
-      ),
-    },
-  }}
-/>
-```
+import { MessagePartPrimitive } from "@assistant-ui/react";
 
-New code should register a toolkit's `render` instead of an inline `by_name` map. See [tools](../../tools/SKILL.md).
-
-### Error display
-
-```tsx
-import { ErrorPrimitive, MessagePrimitive } from "@assistant-ui/react";
-
-<MessagePrimitive.Root>
-  <MessagePrimitive.Parts />
-  <ErrorPrimitive.Root className="mt-2 rounded-md bg-destructive/10 p-2 text-sm text-destructive" role="alert">
-    <ErrorPrimitive.Message />
-  </ErrorPrimitive.Root>
-</MessagePrimitive.Root>
-```
-
-`ErrorPrimitive.Root` always renders its `<div role="alert">`; `.Message` auto reads the error text from message state and returns `null` when there is none, or renders your `children` instead if you pass them. `MessagePrimitive.Error` is the simpler alternative: it renders `children` only when the message has an error, with no `role="alert"` and no automatic text.
-
-### Render after the stream completes
-
-Gate a follow up card, feedback prompt, or generated component on the assistant message having actually finished, so it never flickers through partial states:
-
-```tsx
-<AuiIf
-  condition={(s) => s.message.role === "assistant" && s.message.status?.type === "complete"}
->
-  <FollowUpCard />
-</AuiIf>
-```
-
-`s.message.status` is a discriminated union (`running | requires-action | complete | incomplete`) defined only on assistant messages; the `role === "assistant"` guard keeps the predicate type safe.
-
-### Role based styling
-
-`MessagePrimitive.Root` sets `data-message-id` but not a role attribute. Set your own from the branch you already took in `ThreadPrimitive.Messages`:
-
-```tsx
-function UserMessage() {
+export function PlainText() {
   return (
-    <MessagePrimitive.Root data-role="user" className="flex justify-end">
-      <MessagePrimitive.Parts />
-    </MessagePrimitive.Root>
+    <MessagePartPrimitive.Text
+      component="p"
+      className="whitespace-pre-wrap"
+      smooth={{ drainMs: 400, maxCharsPerFrame: 30 }}
+    />
   );
 }
 ```
 
-## Common Gotchas
+`drainMs` (250) is the time to reveal the backlog, `maxCharIntervalMs` (5) the slowest pace, `maxCharsPerFrame` and `minCommitMs` limit work per frame. Smoothing turns itself off for readers who prefer reduced motion.
 
-**A part type renders nothing**
-- `MessagePrimitive.Parts` with no `children` falls back to sensible defaults (`text` as a `<p>`, `image` via `MessagePartPrimitive.Image`); reasoning, source, file, audio, and unregistered tool or data parts render nothing. Add a case for every part type your backend can produce.
+`MessagePartPrimitive.InProgress` renders its children only while the part streams, and `MessagePartPrimitive.Image` renders the part's image as an `img`; pass `alt`.
 
-**`GenerativeUI` and `.Parts` seem to double render**
-- `MessagePrimitive.GenerativeUI` is a dedicated primitive for generative UI parts, a sibling to `.Parts` and `.Attachments` rather than a slot inside the deprecated `components` map. Render it alongside `.Parts` (or return it from the `generative-ui` case in your `children` function), not both a custom case and the standalone primitive for the same parts.
+## Loading and empty answers
 
-**`ActionBarPrimitive` or `BranchPickerPrimitive` throws "must be used within..."**
-- Both read state from the nearest `MessagePrimitive.Root`. Render them inside your message component, not beside it.
+While an answer is running and has no parts yet, `Parts` calls your function once with an empty text part whose status is `running`. A text renderer with a caret therefore shows a loading state for free. To draw something else, test for it:
 
-**Audio never renders**
-- `Unstable_AudioMessagePart` is deprecated and user only. Send and render audio as a `file` part with an `audio/*` `mimeType` instead.
+```tsx
+import { MessagePartPrimitive, MessagePrimitive } from "@assistant-ui/react";
+
+export function PartsWithLoader() {
+  return (
+    <MessagePrimitive.Parts>
+      {({ part }) => {
+        if (part.type !== "text") return null;
+        if (part.text === "" && part.status?.type === "running")
+          return <p role="status">Thinking</p>;
+        return <MessagePartPrimitive.Text />;
+      }}
+    </MessagePrimitive.Parts>
+  );
+}
+```
+
+That call happens only before the first part. For an indicator that also appears after a tool call, use the `indicator` part of `GroupedParts`.
+
+## Errors
+
+`MessagePrimitive.Error` renders its children when the message ended with an error. `ErrorPrimitive.Root` adds `role="alert"`, and `ErrorPrimitive.Message` prints the error text, or your children instead:
+
+```tsx
+import {
+  ActionBarPrimitive,
+  ErrorPrimitive,
+  MessagePrimitive,
+} from "@assistant-ui/react";
+
+export function MessageError() {
+  return (
+    <MessagePrimitive.Error>
+      <ErrorPrimitive.Root className="border-destructive rounded-md border p-3">
+        <ErrorPrimitive.Message>Something went wrong.</ErrorPrimitive.Message>
+        <ActionBarPrimitive.Reload>Try again</ActionBarPrimitive.Reload>
+      </ErrorPrimitive.Root>
+    </MessagePrimitive.Error>
+  );
+}
+```
+
+`ErrorPrimitive.Root` always renders its box, so keep the `MessagePrimitive.Error` wrapper. A stopped answer (`reason: "cancelled"`) is not an error and does not show here.
+
+With Assistant Cloud, a reply that another tab is still writing also arrives here with `data-run-state="in-progress"` and `role="status"`; style that attribute as a notice rather than a failure, and offer `ActionBarPrimitive.RefreshRun`.
+
+## Keeping part state while streaming
+
+Parts are keyed by `toolCallId` for tool calls and by `id` for the others, when that id is unique among parts of the same type in the message. Without one the key is the type and position. If your own runtime inserts or reorders parts, give them stable ids, or an open disclosure closes when its position changes.

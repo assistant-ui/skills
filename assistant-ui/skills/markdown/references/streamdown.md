@@ -1,51 +1,60 @@
 # Streamdown
 
-`StreamdownTextPrimitive` is the alternative to `MarkdownTextPrimitive` for a text part that benefits from block-aware streaming, incomplete-markdown repair, optional Shiki highlighting, KaTeX math, Mermaid diagrams, or CJK handling. It reads the active message part from context, so it replaces the renderer in the same `MessagePrimitive.Parts` text branch.
+`StreamdownTextPrimitive` renders the text part with [Streamdown](https://github.com/vercel/streamdown). It splits the text into blocks and re-parses only the last one, and it completes half-written syntax such as an open `**`, so the text does not jump while it streams.
 
-## Install the renderer and plugins
+## Contents
 
-Install the base renderer first. Add only the plugins the messages need.
+- [Set up](#set-up)
+- [Tailwind sources](#tailwind-sources)
+- [Math](#math)
+- [Links, images and HTML](#links-images-and-html)
+- [Streaming options](#streaming-options)
+- [Your own code blocks](#your-own-code-blocks)
+- [When it does not work](#when-it-does-not-work)
+
+## Set up
 
 ```bash
 npm install @assistant-ui/react-streamdown streamdown
-npm install @streamdown/code @streamdown/math @streamdown/mermaid
+npm install @streamdown/code @streamdown/math @streamdown/mermaid katex
 ```
 
-The package does not auto-detect plugins. Import and pass each one explicitly so the application controls its feature set and bundle size.
+Install only the plugins you use. They are never picked up on their own; pass each one in `plugins`.
 
-```tsx
+```tsx title="components/streamdown-text.tsx"
 "use client";
 
-import { MessagePrimitive } from "@assistant-ui/react";
+import "katex/dist/katex.min.css";
 import { StreamdownTextPrimitive } from "@assistant-ui/react-streamdown";
 import { code } from "@streamdown/code";
-import { math } from "@streamdown/math";
+import { createMathPlugin } from "@streamdown/math";
 import { mermaid } from "@streamdown/mermaid";
-import "katex/dist/katex.min.css";
 
-const StreamdownText = () => (
-  <StreamdownTextPrimitive
-    plugins={{ code, math, mermaid }}
-    shikiTheme={["github-light", "github-dark"]}
-  />
-);
+const plugins = {
+  code,
+  mermaid,
+  math: createMathPlugin({ singleDollarTextMath: true }),
+};
 
-export function AssistantMessageText() {
-  return (
-    <MessagePrimitive.Parts>
-      {({ part }) => (part.type === "text" ? <StreamdownText /> : null)}
-    </MessagePrimitive.Parts>
-  );
+export function StreamdownText() {
+  return <StreamdownTextPrimitive plugins={plugins} caret="block" />;
 }
 ```
 
-`code` enables Shiki, `math` enables KaTeX, and `mermaid` enables Mermaid. Add `cjk` from `@streamdown/cjk` only for messages where CJK text optimization is needed. The math plugin still requires the KaTeX stylesheet.
+Return `<StreamdownText />` from the `text` branch of `MessagePrimitive.Parts`, in place of `<MarkdownText />`. In the styled `Thread`, replace `MarkdownText` in `thread.aui.tsx`, and in `reasoning.aui.tsx` if you want it there too.
 
-## Include Streamdown Tailwind sources
+| Plugin | Adds |
+| --- | --- |
+| `@streamdown/code` | Shiki highlighting, with `shikiTheme` (GitHub light and dark by default). Version 2 needs Node.js 20 |
+| `@streamdown/math` | KaTeX; import its stylesheet |
+| `@streamdown/mermaid` | Mermaid diagrams, configured with the `mermaid` prop |
+| `@streamdown/cjk` | Correct emphasis and links next to Chinese, Japanese and Korean text |
 
-Streamdown controls, Mermaid fullscreen UI, and the caret use Tailwind classes from package files. Tailwind v4 does not scan those files by default. Add a source directive for the renderer and every installed plugin to the global stylesheet that imports Tailwind.
+## Tailwind sources
 
-```css
+Streamdown's buttons, tables and caret are Tailwind classes inside `node_modules`, which Tailwind v4 does not scan. Add a `@source` line for `streamdown` and one per plugin, relative to your stylesheet:
+
+```css title="app/globals.css"
 @import "tailwindcss";
 
 @source "../node_modules/streamdown/dist/*.js";
@@ -54,62 +63,87 @@ Streamdown controls, Mermaid fullscreen UI, and the caret use Tailwind classes f
 @source "../node_modules/@streamdown/mermaid/dist/*.js";
 ```
 
-Adjust the relative path for a monorepo or hoisted dependency layout. Omit the plugin lines for packages that are not installed. Import `streamdown/styles.css` only when using the native `animated` prop or `createAnimatePlugin`; a `caret` alone does not need it.
+In a monorepo the path needs more `../` segments. The classes use shadcn/ui color variables; without shadcn/ui, define the ones listed in Streamdown's README.
 
-## Streaming behavior
+## Math
 
-`mode="streaming"` is the default. Streamdown splits markdown into blocks so completed blocks remain stable while the current block grows. In streaming mode it repairs incomplete syntax only in the trailing block unless `parseIncompleteMarkdown={false}` or a custom `parseMarkdownIntoBlocksFn` is supplied.
+The ready-made `math` plugin only reads `$$`. Inline `$x$` stays plain text, and so does `\(x\)` after `normalizeMathDelimiters` has turned it into `$x$`. Create the plugin with `singleDollarTextMath: true`, as above, and preprocess the text:
 
-`defer` defaults to `false`. Set it when parsing a growing message should yield priority to typing and scrolling. It uses React deferred values, so intermediate states can be skipped under load but the final message still renders. Keep the value constant for the component lifetime because changing it remounts the renderer path.
+```tsx title="components/streamdown-math.tsx"
+"use client";
 
-`smooth` also defaults to `false`. It adds assistant-ui's typewriter reveal and can accept smooth options. Prefer Streamdown's native `animated` prop for word-level entrance animation. A caret remains active until smooth output catches up with the received text.
+import {
+  escapeCurrencyDollars,
+  normalizeMathDelimiters,
+  StreamdownTextPrimitive,
+} from "@assistant-ui/react-streamdown";
+import { createMathPlugin } from "@streamdown/math";
 
-```tsx
-<StreamdownTextPrimitive defer smooth={false} caret="block" />
+const plugins = { math: createMathPlugin({ singleDollarTextMath: true }) };
+
+const preprocess = (text: string) =>
+  escapeCurrencyDollars(normalizeMathDelimiters(text));
+
+export function StreamdownMath() {
+  return <StreamdownTextPrimitive plugins={plugins} preprocess={preprocess} />;
+}
 ```
 
-## Customize and migrate
+The helpers are the ones described in [latex-mermaid](./latex-mermaid.md#why-preprocess).
 
-The primitive accepts a `components` map with regular markdown components plus assistant-ui compatible `SyntaxHighlighter` and `CodeHeader` entries. `componentsByLanguage` has priority for one fenced language, so a custom Mermaid renderer can coexist with an ordinary highlighter.
+## Links, images and HTML
 
-```tsx
+- **Links** to other sites open a confirmation dialog by default. Turn it off with `linkSafety={{ enabled: false }}`, or skip it for some sites with `linkSafety={{ enabled: true, onLinkCheck: (url) => url.startsWith("https://example.com/") }}`.
+- **Images** load from any host by default, so a model can send data out through an image URL. Restrict them:
+
+```tsx title="components/restricted-streamdown.tsx"
+"use client";
+
 import { StreamdownTextPrimitive } from "@assistant-ui/react-streamdown";
 
-<StreamdownTextPrimitive
-  components={{
-    SyntaxHighlighter: MySyntaxHighlighter,
-    CodeHeader: MyCodeHeader,
-  }}
-  componentsByLanguage={{
-    mermaid: { SyntaxHighlighter: MermaidRenderer },
-  }}
-/>;
+export function RestrictedStreamdown() {
+  return (
+    <StreamdownTextPrimitive
+      security={{
+        allowedImagePrefixes: ["https://cdn.example.com/"],
+        allowedProtocols: ["https", "mailto"],
+        allowDataImages: false,
+        defaultOrigin: "https://example.com",
+      }}
+    />
+  );
+}
 ```
 
-This is the migration seam for an existing `MarkdownTextPrimitive` code header or highlighter. For custom code tags, use `useIsStreamdownCodeBlock()` to distinguish a fence from inline code, or `useStreamdownPreProps()` to read the containing pre props.
+  `defaultOrigin` is required as soon as a prefix list is anything but `["*"]`. A prefix has to be a full origin such as `https://example.com/`. `"https://"` alone matches nothing, so `allowedLinkPrefixes: ["https://"]` would block every web link.
+- **HTML** in the text is rendered after sanitizing. `allowedTags={{ mention: ["user_id"] }}` lets a custom tag through. Do not allow `iframe`, `object`, `embed` or a `style` attribute.
 
-`preprocess` is available for the same math helpers exported by this package: `normalizeMathDelimiters`, `rewriteCustomMathTags`, `rewriteLatexBracketDelimiters`, and `escapeCurrencyDollars`. The helpers run on the accumulated text before Streamdown parses it. See [latex-mermaid.md](./latex-mermaid.md) for delimiter behavior and code-span protection.
+Your own `rehypePlugins` run after the sanitizer, so they can add unsafe markup back.
 
-## Safety and controls
+## Streaming options
 
-`security` restricts allowed link and image prefixes, protocols, data images, and relative URL origin. It overrides Streamdown's permissive defaults. `linkSafety` can require confirmation before navigating an external link. Use one or both when rendering untrusted assistant output in a context where links or images need application policy.
+| Prop | Default | Use |
+| --- | --- | --- |
+| `mode` | `"streaming"` | `"static"` renders finished text in one pass, for a page of old messages |
+| `defer` | `false` | Parses at low priority. Do not change it after mount |
+| `smooth` | `false` | assistant-ui's gradual reveal, on top of block streaming |
+| `animated` | `false` | Streamdown's word-by-word fade. Import `streamdown/styles.css` for it |
+| `caret` | none | `"block"` or `"circle"` at the end of the text while it streams |
+| `parseIncompleteMarkdown` | on | `false` shows unfinished syntax as written |
+| `controls` | `true` | `false`, or an object such as `{ table: false }`, removes the copy, download and zoom buttons |
 
-`controls` enables code, table, and Mermaid controls. Set `controls={false}` to remove them, or use an object to configure individual areas. `containerProps` and `containerClassName` apply to the primitive's outer div, whose `data-status` mirrors the smooth stream status.
+Use `smooth` or `animated`, not both.
 
-## Common failures
+## Your own code blocks
 
-**The renderer displays no text**
+`components` takes HTML tags plus the same `SyntaxHighlighter` and `CodeHeader` slots as `MarkdownTextPrimitive`, and `componentsByLanguage` works the same way, so highlighters written for one work in the other. As soon as you set one of them, your components draw all fenced code, and the copy and download buttons of Streamdown's own code block are gone.
 
-- It must be mounted in a `MessagePrimitive.Parts` text branch. It reads the current message part and has no markdown string prop.
+Setting only `components.code` hands you inline and fenced code alike. Tell them apart with `useIsStreamdownCodeBlock()`.
 
-**Plugin features are absent**
+## When it does not work
 
-- Installing a plugin package is not enough. Import its plugin value and include it in `plugins`.
+**Buttons without padding, no caret.** The `@source` lines are missing or point to the wrong folder.
 
-**The caret or controls look broken**
+**A plugin does nothing.** It is installed but not in `plugins`.
 
-- Add `@source` directives for `streamdown` and every installed plugin to the Tailwind entry stylesheet.
-
-**A partial response changes completed content**
-
-- Keep `mode="streaming"` and avoid a custom block parser unless the application has a concrete parsing requirement.
+**Links ask for confirmation.** That is the default; see `linkSafety`.

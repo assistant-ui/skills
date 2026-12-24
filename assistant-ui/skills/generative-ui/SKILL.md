@@ -1,59 +1,155 @@
 ---
 name: generative-ui
-description: "Lets the model compose interfaces at runtime from a component vocabulary instead of one hand-written component per tool, and covers every generative UI pattern in the framework. Use for the model-driven present tool: JSONGenerativeUI, defaultGenerativeUILibrary, and present({ display }) from @assistant-ui/generative-ui/react, registered through AuiConfig({ tools: Tools({ toolkit }) }). Also covers the backend-driven MessagePrimitive.GenerativeUI primitive and its component allowlist, the Slack Block Kit and Microsoft Teams Adaptive Card renderers and their action decoders, A2UI surfaces over AG-UI, and the third-party OpenUI integration. Route here when the model should design its own layout rather than fill one you wrote, when an unknown _type or component name throws or silently renders nothing, or when a generative UI tree needs to post to Slack or Teams or paint an A2UI surface. For a widget tied to one tool call you already know about, use tool-ui in the tools skill instead."
+description: "Lets a model or backend compose UI in an assistant-ui thread at runtime. Use for the render_spec and present tools, toSpecCatalog, createSpecToolkit, createWidgetToolkit, JSONGenerativeUI, defaultGenerativeUILibrary, promptUser, MessagePrimitive.GenerativeUI, sandboxed show_widget HTML from generative-frame, A2UI surfaces, OpenUI, and converting a UI tree to Slack Block Kit or Teams Adaptive Cards. Also when the model never calls present, a generated Card stays blank, or the chat stops after drawing UI. For a renderer tied to one known tool use the tools skill; for prebuilt components use elements."
 license: MIT
 ---
 
 # assistant-ui Generative UI
 
-**Always consult [assistant-ui.com/llms.txt](https://www.assistant-ui.com/llms.txt) for the latest API.**
+You ship a set of components and something else decides at runtime how to arrange them: the model through a tool call, or your backend through a message part. `@assistant-ui/generative-ui` holds the component vocabulary and `generative-frame` holds spec mode and the sandboxed frame.
 
-Generative UI inverts the usual tool-rendering relationship. Instead of one hand-written component per tool call, you ship a vocabulary of components and let something assemble a tree from it: either the model, through the `present` tool, or your backend, through a message part or a LangGraph event. `@assistant-ui/generative-ui` ships a default vocabulary of 29 components (cards, facts, tables, charts, forms, controls) plus converters that turn the same tree into Slack Block Kit or a Microsoft Teams Adaptive Card, and one that turns an A2UI surface into it, so a composition built once can render in the browser and outside it.
+Written for the 0.16 release line. If the project has other versions installed, trust the types in its node_modules, then the docs: add .mdx to any docs URL for Markdown, or start at [llms.txt](https://www.assistant-ui.com/llms.txt).
 
-## References
+## Pick the pattern
 
-- [./references/vocabulary.md](./references/vocabulary.md) -- the 29 default components and how to add your own with `defineGenerativeComponents`
-- [./references/actions.md](./references/actions.md) -- `_action` dispatch, `createActionRegistry`, and the `$input` shapes interactive components send back
-- [./references/renderers.md](./references/renderers.md) -- `MessagePrimitive.GenerativeUI` and its allowlist, the Slack and Teams converters, and why the two spec shapes do not interchange
-- [./references/a2ui-openui.md](./references/a2ui-openui.md) -- A2UI surfaces over AG-UI and the third-party OpenUI integration
-- [./references/tokens.md](./references/tokens.md) -- the shared token arrays and how to restyle or override the vocabulary
+Decide by who arranges the UI and whether model-written code has to run.
 
-## Which generative UI pattern?
+| Situation | Use |
+| --- | --- |
+| The answer is read once, such as an explanation or a short list | Plain Markdown. Add no tool |
+| One tool whose arguments and result you already know | A `render` on that tool: [tools](../tools/SKILL.md) |
+| The model arranges your components: dashboards, comparisons, plans, forms | **Spec mode** (`render_spec`), the default for new apps |
+| Same, but the UI must pause the run and return the user's answer as the tool result | **`promptUser()`** from `JSONGenerativeUI` |
+| An AG-UI or A2A agent streams A2UI surfaces | The **`present`** tool as renderer: [a2ui-openui.md](./references/a2ui-openui.md) |
+| A calculator, simulation, game, or a visual your components cannot draw | **Frame mode** (`show_widget`), model-written HTML in a sandbox: [generative-frame.md](./references/generative-frame.md) |
+| Your backend decides the tree and emits it as a message part | `MessagePrimitive.GenerativeUI` with an allowlist: [renderers.md](./references/renderers.md) |
+| A LangGraph graph pushes `ui_message` events | `makeAssistantDataUI`, see [LangGraph generative UI](https://www.assistant-ui.com/docs/runtimes/langgraph/generative-ui) |
+| The app already uses OpenUI's component kit | The third-party `@openuidev/assistant-ui`: [a2ui-openui.md](./references/a2ui-openui.md) |
 
-Two questions separate the patterns: does the **model** compose the layout or do you bind it ahead of time, and does the UI originate from a **tool call** or from a part your backend emits.
+Spec mode and `present` draw the same 35 components. In spec mode the model streams a flat spec as JSON Patch lines, so elements appear one by one, controls can share state, and validation errors go back to the model as the tool result. `present` takes one nested JSON tree with no state and no validation result. Both run no model-written code.
 
-| Pattern | API | Best for |
-|---|---|---|
-| The `present` tool | `JSONGenerativeUI` + `present` | The model composes dashboards, cards, and layouts from a vocabulary you ship |
-| Tool UI | toolkit `render` (see [tools](../tools/SKILL.md)) | A widget tied to one tool call you already know about |
-| Generative UI primitive | `MessagePrimitive.GenerativeUI` + allowlist | A backend that already emits `generative-ui` message parts |
-| LangGraph data UI | `makeAssistantDataUI` + `ui_message` | LangGraph agents emitting UI on the LangGraph stream, see [assistant-ui.com/docs/runtimes/langgraph/generative-ui](https://www.assistant-ui.com/docs/runtimes/langgraph/generative-ui) |
-| OpenUI | `@openuidev/assistant-ui`, third party | Already invested in the OpenUI ecosystem and its component kit |
+Of the model-composed formats, React Native supports spec mode only: `present` renders DOM elements and frames need a browser. Vue has spec mode through `@assistant-ui/generative-ui/vue`; see the [vue](../vue/SKILL.md) skill. Solid and Svelte have neither.
 
-The first two are tool-driven, so the model decides when UI appears; the LangGraph row is backend-driven, so your agent does. `present` and the generative UI primitive both take a JSON component tree, but in non-interchangeable shapes, see [Spec shape differences](./references/renderers.md#spec-shape-differences). A tree built for `present` is also the shape the Slack and Teams converters accept and the A2UI converter produces.
+## Spec mode with sandboxed widgets
 
-## Quick start
-
-Install the package, add the styled element, and enable the `"use generative"` compiler for your framework:
-
-`zod` is an optional peer dependency imported by the `/react` entry, so install it with the package.
+This setup gives the model both `render_spec` and the frame tools, plus the rules for choosing between Markdown, a spec, and a widget.
 
 ```bash
-npm install @assistant-ui/generative-ui zod
-npx assistant-ui@latest add generative-ui
+npm install @assistant-ui/generative-ui generative-frame zod
+npx shadcn@latest add @assistant-ui/generative-ui
 ```
 
-```ts title="next.config.ts"
-import { withAui } from "@assistant-ui/next";
+The shadcn command needs the `@assistant-ui` entry in `components.json`, or a Base UI project gets the Radix version; see [elements](../elements/SKILL.md#install).
 
-export default withAui({
-  /* your Next config */
+The second command installs the vocabulary stylesheet and `styledGenerativeUILibrary`, which adds a Markdown renderer and drawn diagrams and maps to the default library.
+
+```tsx title="app/generative-ui.tsx"
+"use client";
+
+import {
+  createWidgetToolkit,
+  useWidgetInstructions,
+} from "generative-frame/assistant-ui";
+import { createSpecToolkit } from "generative-frame/spec/assistant-ui";
+import { toSpecCatalog } from "@assistant-ui/generative-ui/spec";
+import { styledGenerativeUILibrary } from "@/components/assistant-ui/elements/generative-ui";
+
+const { catalog, components } = toSpecCatalog(styledGenerativeUILibrary, {
+  actions: {
+    approve_order: {
+      description: "Approves the order in `orderId`.",
+      params: {
+        type: "object",
+        properties: { orderId: { type: "string" } },
+        required: ["orderId"],
+      },
+    },
+  },
 });
+
+export const generativeUI = createWidgetToolkit({
+  spec: createSpecToolkit(catalog, {
+    components,
+    handlers: {
+      approve_order: (params) =>
+        fetch(`/api/orders/${params["orderId"]}/approve`, { method: "POST" }),
+    },
+  }),
+});
+
+export function GenerativeUIInstructions() {
+  useWidgetInstructions(generativeUI.tools);
+  return null;
+}
 ```
 
-Vite and TanStack Start use `aui()` from `@assistant-ui/vite` (`plugins: [aui({ ... })]`); Expo and bare React Native use `const { withAui } = require("@assistant-ui/metro");` in `metro.config.js`. The directive lets one file declare tools that both the browser and your server route import: the compiler strips the browser-only halves from the server build and the schemas from the client build.
+```tsx title="app/MyRuntimeProvider.tsx"
+"use client";
 
-`JSONGenerativeUI` turns a component library into the model-facing schema for `present`. Register the result on a toolkit like any other tool:
+import type { ReactNode } from "react";
+import {
+  AssistantRuntimeProvider,
+  AuiConfig,
+  Tools,
+} from "@assistant-ui/react";
+import { useChatRuntime } from "@assistant-ui/ai-sdk";
+import { lastAssistantMessageIsCompleteWithToolCalls } from "ai";
+import { GenerativeUIInstructions, generativeUI } from "./generative-ui";
+
+export function MyRuntimeProvider({ children }: { children: ReactNode }) {
+  const runtime = useChatRuntime({
+    sendAutomaticallyWhen: lastAssistantMessageIsCompleteWithToolCalls,
+  });
+  const config = AuiConfig({
+    tools: Tools({ toolkit: generativeUI.toolkit }),
+  });
+
+  return (
+    <AssistantRuntimeProvider runtime={runtime} config={config}>
+      <GenerativeUIInstructions />
+      {children}
+    </AssistantRuntimeProvider>
+  );
+}
+```
+
+These tools run in the browser and upload their schemas with each request. The route only forwards them, and passes on `system`, which carries the instructions:
+
+```ts title="app/api/chat/route.ts"
+import { openai } from "@ai-sdk/openai";
+import { frontendTools } from "@assistant-ui/ai-sdk";
+import {
+  convertToModelMessages,
+  createUIMessageStreamResponse,
+  isStepCount,
+  streamText,
+  toUIMessageStream,
+} from "ai";
+
+export async function POST(req: Request) {
+  const { messages, system, tools } = await req.json();
+  const aiSDKTools = { ...frontendTools(tools ?? {}) };
+
+  const result = streamText({
+    model: openai("gpt-6-luna"),
+    instructions: system,
+    messages: await convertToModelMessages(messages, { tools: aiSDKTools }),
+    tools: aiSDKTools,
+    stopWhen: isStepCount(10),
+    abortSignal: req.signal,
+  });
+
+  return createUIMessageStreamResponse({
+    stream: toUIMessageStream({ stream: result.stream }),
+  });
+}
+```
+
+The instructions carry the whole catalog, about 23,000 characters for the default vocabulary, on every request. To load it on demand instead, call `useWidgetInstructions(generativeUI.tools, { preload: { modules: [] } })`; the model then calls `read_me` before its first spec.
+
+## The `present` and `prompt_user` tools
+
+Use these for A2UI, for UI that must return an answer to the run, or when you want one tool and no `generative-frame` dependency. They are declared in a `"use generative"` file as literal calls on a top-level `JSONGenerativeUI` instance, so the project needs the compiler plugin (`withAui` from `@assistant-ui/next`, `aui()` from `@assistant-ui/vite`), described in [tools](../tools/SKILL.md).
 
 ```tsx title="app/toolkit.tsx"
 "use generative";
@@ -61,117 +157,70 @@ Vite and TanStack Start use `aui()` from `@assistant-ui/vite` (`plugins: [aui({ 
 import { defineToolkit } from "@assistant-ui/react";
 import {
   JSONGenerativeUI,
+  createActionRegistry,
   defaultGenerativeUILibrary,
 } from "@assistant-ui/generative-ui/react";
 
 const generative = new JSONGenerativeUI({
   library: defaultGenerativeUILibrary,
+  actions: createActionRegistry({
+    submit_answers: ({ payload }) => payload["$input"],
+  }),
 });
 
 export default defineToolkit({
   present: generative.present({ display: "standalone" }),
+  prompt_user: generative.promptUser(),
 });
 ```
 
-`display: "standalone"` renders the result on its own surface, outside the chain-of-thought trace; omit it to render inline. The default vocabulary is already a working setup with no components of your own, see [vocabulary.md](./references/vocabulary.md) for the full list and how to extend it.
+Register it with `Tools({ toolkit })` and the same `sendAutomaticallyWhen` as above. Two things differ from spec mode:
 
-Register the toolkit on the client through `AuiConfig`, and set `sendAutomaticallyWhen` so the run continues once the frontend tool resolves:
+1. **The client does not upload these schemas.** The route has to import the toolkit. In the route above, replace the `frontendTools` line with the two below; it still forwards uploaded tools, so one route serves both setups.
 
-```tsx title="app/MyRuntimeProvider.tsx"
-"use client";
+   ```ts
+   import { AISDKToolkit } from "@assistant-ui/ai-sdk";
+   import toolkit from "@/app/toolkit";
 
-import { AssistantRuntimeProvider, AuiConfig, Tools } from "@assistant-ui/react";
-import { useChatRuntime } from "@assistant-ui/ai-sdk";
-import { lastAssistantMessageIsCompleteWithToolCalls } from "ai";
-import toolkit from "./toolkit";
+   const aiToolkit = new AISDKToolkit({ toolkit });
 
-export function MyRuntimeProvider({
-  children,
-}: {
-  children: React.ReactNode;
-}) {
-  const runtime = useChatRuntime({
-    sendAutomaticallyWhen: lastAssistantMessageIsCompleteWithToolCalls,
-  });
-  const config = AuiConfig({ tools: Tools({ toolkit }) });
+   // inside POST
+   const aiSDKTools = await aiToolkit.tools({ frontend: tools });
+   ```
 
-  return (
-    <AssistantRuntimeProvider runtime={runtime} config={config}>
-      {children}
-    </AssistantRuntimeProvider>
-  );
-}
-```
+2. **The schema never mentions your action types.** Name them in the instructions, or the model invents its own and the clicks do nothing, for example: "In `prompt_user`, set `_action: { "type": "submit_answers" }` on the `Form`."
 
-`present` is a frontend tool: it resolves in the browser, and without `sendAutomaticallyWhen` the UI renders and the conversation stops before the model says anything else.
+To offer both setups, merge the toolkits as `{ ...toolkit, ...generativeUI.toolkit }` in a client module at module scope.
 
-The route imports the same toolkit module. The compiler resolves that import to the server build, so only the schemas cross over and no browser code enters your server bundle:
+## Rules
 
-```ts title="app/api/chat/route.ts"
-import { openai } from "@ai-sdk/openai";
-import { AISDKToolkit } from "@assistant-ui/ai-sdk";
-import { convertToModelMessages, stepCountIs, streamText } from "ai";
-import toolkit from "@/app/toolkit";
+- Create toolkits and catalogs at module scope. A new toolkit object on each render re-registers every tool.
+- Treat every prop, action payload, and URL as model output. Check action params in the handler, and pass `imageOrigins` when the app handles private data, because loading a model-chosen image URL can leak what the model has read.
+- Handlers in a `"use generative"` file ship in the server bundle too, so keep browser-only imports out of them.
 
-const aiToolkit = new AISDKToolkit({ toolkit });
+## Gotchas
 
-export async function POST(req: Request) {
-  const { messages, tools } = await req.json();
+| Symptom | Cause and fix |
+| --- | --- |
+| The UI renders, then the chat stops | These tools resolve in the browser, and only the client can continue the run. Set `sendAutomaticallyWhen` on `useChatRuntime` |
+| The model never calls `present` | Its schema is not uploaded. Import the toolkit in the route through `AISDKToolkit`, or build with `backendless` when no server of yours does ([tools](../tools/SKILL.md)) |
+| A `present` card is blank until the call ends | Only `Text`, `Caption`, and `Markdown` render while arguments stream, and a component that waits hides everything inside it. Use spec mode when the UI should appear piece by piece |
+| Part of a `present` tree is missing | An unknown `_type` renders nothing and logs an error in development. A component that throws also renders nothing |
+| `Markdown` shows raw source, or `Diagram` and `Map` show text | The default library ships no renderers for them. Use `styledGenerativeUILibrary`: [tokens.md](./references/tokens.md) |
+| Buttons in a `present` tree do nothing | The model used an action `type` you did not register, which logs a warning in development. List the types in the instructions: [actions.md](./references/actions.md) |
+| A `generative-ui` message part shows nothing | The stock `Thread` skips that part type. Wire the primitive: [renderers.md](./references/renderers.md) |
 
-  const result = streamText({
-    model: openai("gpt-5.6-luna"),
-    messages: await convertToModelMessages(messages),
-    stopWhen: stepCountIs(10),
-    tools: await aiToolkit.tools({ frontend: tools }),
-  });
+## References
 
-  return result.toUIMessageStreamResponse();
-}
-```
+- [vocabulary.md](./references/vocabulary.md): all 35 components with props and form constraints, and how to add your own
+- [actions.md](./references/actions.md): buttons and controls that call your code, `$field` references, `prompt_user` results, confirmation
+- [generative-frame.md](./references/generative-frame.md): sandboxed widgets, their security model, spec mode with your own catalog, server execution, React Native
+- [renderers.md](./references/renderers.md): backend-emitted parts, Slack, and Microsoft Teams
+- [tokens.md](./references/tokens.md): token values, theme variables, CSS hooks, and the styled library
+- [a2ui-openui.md](./references/a2ui-openui.md): A2UI surfaces over AG-UI or A2A, and the OpenUI integration
 
-When no backend of yours imports the toolkit module, for example a cloud-hosted run, compile with `backendless: true` so the client keeps every schema uploadable, including `present`'s:
+## Related skills
 
-```ts title="next.config.ts"
-export default withAui({ ...yourConfig, aui: { backendless: true } });
-```
-
-## Style it
-
-`npx assistant-ui@latest add generative-ui`, run above, installs the shipped stylesheet plus `components/assistant-ui/elements/generative-ui.tsx`, which exports `styledGenerativeUILibrary`: the same 29 components with a real markdown renderer swapped in for the default plain-text one. It is a `"use client"` module, so wiring it into a `"use generative"` toolkit file follows the client-module rule in the gotchas below; see [tokens.md](./references/tokens.md) for the exact override pattern, the `data-aui` styling hooks, and the token arrays.
-
-## Beyond present
-
-- Extend the vocabulary with your own components, or read back a model-produced tree for display: [vocabulary.md](./references/vocabulary.md).
-- Let rendered nodes call back into your app through `_action`: [actions.md](./references/actions.md).
-- Render a `generative-ui` message part your backend already emits, with `MessagePrimitive.GenerativeUI` and a consumer-provided allowlist: [renderers.md](./references/renderers.md).
-- Post a tree to Slack or Microsoft Teams, or render an A2UI surface over AG-UI, or wire the third-party OpenUI integration: [renderers.md](./references/renderers.md) and [a2ui-openui.md](./references/a2ui-openui.md).
-
-## Common Gotchas
-
-**`present` renders the UI, then the conversation just stops**
-- `present` is a frontend tool; without `sendAutomaticallyWhen: lastAssistantMessageIsCompleteWithToolCalls` on `useChatRuntime`, the run never continues after it resolves.
-
-**The model never learns about `present` on a cloud-hosted backend**
-- The client build skips uploading frontend and human schemas because it assumes your backend imported the same toolkit module. Compile with `aui: { backendless: true }` when no server of yours does.
-
-**`styledGenerativeUILibrary` breaks the `"use generative"` build**
-- It is a `"use client"` module. A `"use generative"` file may reference it only as the inline `render` value inside a `defineGenerativeComponents` call, never as a spread, a top-level constant, or the `library` option directly. Passing it straight to `library` works only in a plain file with no `"use generative"` directive; see [tokens.md](./references/tokens.md).
-
-**A `generative-ui` message part renders nothing**
-- The default shadcn `Thread` does not wire `MessagePrimitive.GenerativeUI`. Opt in explicitly in your message renderer; see [renderers.md](./references/renderers.md).
-
-**Unknown component name: silent drop versus thrown error**
-- The `present` tool path drops an unrecognized `_type` and warns in development. The generative UI primitive throws a typed `GenerativeUIRenderError` unless you pass `Fallback`. Neither boundary constrains the props those components receive; validate `href`/`src` values yourself and never forward agent-supplied props into `dangerouslySetInnerHTML`.
-
-**Slack or Teams output does not match the browser**
-- Conversion is total but lossy: read the returned `warnings` array. Only a `$type` tree built for `present` converts; the primitive's `{ component, props }` shape has no Slack, Teams, or A2UI converter.
-
-**`useChatRuntime` never emits a native `generative-ui` part**
-- The AI SDK maps tool results to `tool-call` parts, not `generative-ui` parts. Bridge with a `render_gui` tool whose result you parse into a spec yourself (the docs call that helper `parseRenderGuiResult`; it is not a package export); see [renderers.md](./references/renderers.md).
-
-## Related Skills
-
-- [tools](../tools/SKILL.md) -- toolkit authoring, the `"use generative"` compiler, and tool UI for a widget tied to one specific tool call
-- [elements](../elements/SKILL.md) -- installing the `generative-ui` styled element and the rest of the catalog
-- [primitives](../primitives/SKILL.md) -- `MessagePrimitive` and the other unstyled building blocks
-- [runtime](../runtime/SKILL.md) -- `AuiConfig`, `Tools`, and the rest of the config plumbing
+- [tools](../tools/SKILL.md): toolkits, the compiler, and a renderer for one known tool
+- [copilots](../copilots/SKILL.md): state that both the user and the model keep editing, and artifacts
+- [elements](../elements/SKILL.md): installing styled components

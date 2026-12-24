@@ -1,191 +1,128 @@
-# Runtime Types
+# Types
 
-Core type definitions for the assistant-ui runtime system, exported from `@assistant-ui/react` (most are re-exported from `@assistant-ui/core`, where the runtime-agnostic definitions live).
+Which type name fits a value, and the shapes you meet when you read or build messages. All names here come from `@assistant-ui/react`.
 
-## Message types
+## Contents
 
-```typescript
-type ThreadMessage = ThreadUserMessage | ThreadAssistantMessage | ThreadSystemMessage;
+- [Store values and runtime snapshots](#store-values-and-runtime-snapshots)
+- [Which message type](#which-message-type)
+- [Parts](#parts)
+- [Status](#status)
+- [Metadata](#metadata)
+- [Attachments](#attachments)
 
-interface ThreadUserMessage {
-  id: string;
-  role: "user";
-  content: readonly MessagePart[];
-  attachments?: readonly Attachment[];
-  createdAt: Date;
-}
+## Store values and runtime snapshots
 
-interface ThreadAssistantMessage {
-  id: string;
-  role: "assistant";
-  content: readonly MessagePart[];
-  status: MessageStatus;
-  createdAt: Date;
-}
+Both the client and the runtime object have `getState()`, and the two return different things. Decide by where the value comes from:
 
-interface ThreadSystemMessage {
-  id: string;
-  role: "system";
-  content: readonly MessagePart[];
-  createdAt: Date;
-}
-```
+- From `useAuiState`, from `aui.<scope>.getState()`, or from a primitive's render function: a **store value**, with the short name.
+- From `runtime.thread.getState()`, `runtime.threads.mainItem.getState()` or any other `*Runtime` object: a **runtime snapshot**, with `Runtime` in the name.
 
-A history adapter, `ThreadMessageLike`, or an `ExternalStoreRuntime` deals in a looser shape (`content` can be a plain string, `id` and `createdAt` are optional); see [local-runtime.md](./local-runtime.md) and [external-store.md](./external-store.md).
+```ts title="lib/describe.ts"
+import type {
+  AssistantClient,
+  AssistantRuntime,
+  ThreadRuntimeState,
+  ThreadState,
+} from "@assistant-ui/react";
 
-## Message status
+export const isBlank = (thread: ThreadState) => thread.isEmpty;
 
-`status` is an object with a `type` discriminator, never a bare string.
+export const isIdle = (thread: ThreadRuntimeState) => !thread.isRunning;
 
-```typescript
-type MessageStatus =
-  | { type: "running" }
-  | { type: "requires-action"; reason: "tool-calls" | "interrupt" }
-  | { type: "complete"; reason: "stop" | "unknown" }
-  | {
-      type: "incomplete";
-      reason: "cancelled" | "tool-calls" | "length" | "content-filter" | "other" | "error";
-      error?: unknown;
-    };
-```
-
-A text or reasoning part reports `status.type === "running"` only while it is the last part of the message; every earlier part is already complete. Tool-call parts are exempt, their status comes from whether they have a result.
-
-## Message parts
-
-```typescript
-type MessagePart = TextPart | ImagePart | ToolCallPart | ReasoningPart | SourcePart | FilePart | DataMessagePart;
-
-interface TextPart {
-  type: "text";
-  text: string;
-}
-
-interface ImagePart {
-  type: "image";
-  image: string;
-}
-
-interface ToolCallPart {
-  type: "tool-call";
-  toolCallId: string;
-  toolName: string;
-  args: unknown;
-  argsText: string;
-  result?: unknown;
-  isError?: boolean;
-  artifact?: unknown;
-  approval?: { id: string; approved?: boolean; reason?: string }; // server-side approval gate
-}
-
-interface ReasoningPart {
-  type: "reasoning";
-  text: string;
-}
-
-interface SourcePart {
-  type: "source";
-  sourceType: "url";
-  id: string;
-  url: string;
-  title?: string;
-}
-
-interface FilePart {
-  type: "file";
-  filename?: string;
-  data: string;
-  mimeType: string;
-}
-
-// A ThreadMessageLike content entry with a "data-" prefixed type converts to this automatically
-interface DataMessagePart {
-  type: `data-${string}`;
-  data: unknown;
+export function describe(aui: AssistantClient, runtime: AssistantRuntime) {
+  return {
+    blank: isBlank(aui.thread.getState()),
+    idle: isIdle(runtime.thread.getState()),
+  };
 }
 ```
 
-An `approval` with no `approved` field is pending (the run is paused, waiting for the user); `approved: true` means allow, `approved: false` means deny. See the tool-calling sections of [local-runtime.md](./local-runtime.md) and [external-store.md](./external-store.md).
+| Store value | Runtime snapshot | Only in the store value | Only in the snapshot |
+| --- | --- | --- | --- |
+| `ThreadState` | `ThreadRuntimeState` | `isEmpty`, `tasks`, `composer`; its messages are `MessageState` | |
+| `MessageState` | `MessageRuntimeState` | `parts`, `composer`, `isCopied`, `isHovering`, `submission` | |
+| `ComposerState` | `ComposerRuntimeState` (`ThreadComposerState` or `EditComposerState`) | | `parentId` and `sourceId` on an edit composer |
+| `AttachmentState` | `AttachmentRuntimeState` | | `source` |
+| `ThreadListItemState` | `ThreadListItemRuntimeState` | | `isMain` |
+| `ThreadsState` | `ThreadListState` | `main`; `threadItems` is an array | `threadItems` is a record by id |
+| `PartState` | `MessagePartState` | | |
 
-## Attachment types
+What the compiler says about a wrong pair:
 
-```typescript
-interface Attachment {
-  id: string;
-  type: "image" | "document" | "file" | (string & {}); // custom strings beyond the three are accepted
-  name: string;
-  contentType?: string;
-  file?: File;
-  content?: readonly AttachmentContent[];
-  status: { type: "running" | "requires-action" | "complete"; reason?: string; progress?: number };
-}
+- `Type 'ThreadRuntimeState' is missing the following properties from type 'ThreadState': isEmpty, tasks, composer` means a snapshot reached code that expects a store value.
+- `Property 'isMain' does not exist on type 'ThreadListItemState'` means the value is a store value. Compare `s.threadListItem.id` with `s.threads.mainThreadId` instead.
+- For the composer, attachment and thread list item the compiler says nothing, because their snapshots have every field the store type requires. Fix those annotations by origin even when the build passes.
 
-type PendingAttachment = Attachment & { status: { type: "running" | "requires-action"; reason?: string; progress?: number } };
-type CompleteAttachment = Attachment & { status: { type: "complete" }; content: readonly AttachmentContent[] };
+Components rarely need these names. Let `useAuiState` infer, and annotate only props and helpers.
 
-type AttachmentContent = { type: "text"; text: string } | { type: "image"; image: string } | { type: "file"; data: string; mimeType: string; filename?: string };
+## Which message type
+
+| Type | Is |
+| --- | --- |
+| `ThreadMessage` | A complete message as the runtime holds it: `id`, `role`, `createdAt`, `content`, `metadata`, plus `status` for assistant and `attachments` for user messages. A `ChatModelAdapter` receives these, and a history adapter stores them. |
+| `MessageState` | A `ThreadMessage` in the store, with `parts`, `composer`, branch and hover fields. |
+| `ThreadMessageLike` | A loose input format. `content` may be a string; ids, dates and `status` are optional. For `initialMessages`, `thread.reset()` and `convertMessage`. |
+| `AppendMessage` | A new or edited message handed to `onNew` or `onEdit`: a `ThreadMessage` without `id`, with `parentId`, `sourceId` and `runConfig`. |
+| `CreateAppendMessage` | What you pass to `aui.thread.append()`: a string, or an object where only `content` is required. |
+| `ExportedMessageRepository` | The message tree, `{ headId, messages: [{ message, parentId }] }`. Its `fromArray` and `fromBranchableArray` helpers build one from `ThreadMessageLike`. |
+
+`fromThreadMessageLike(like, fallbackId, fallbackStatus)` turns the loose format into a `ThreadMessage`.
+
+## Parts
+
+`message.content` holds the parts as data. In the store, `message.parts` holds the same parts, each with its own resolved `status`; prefer it in UI code. Narrow by `type`:
+
+```ts title="lib/message-text.ts"
+import type { ThreadMessage, ToolCallMessagePart } from "@assistant-ui/react";
+
+export const textOf = (message: ThreadMessage) =>
+  message.content
+    .map((part) => (part.type === "text" ? part.text : ""))
+    .join("");
+
+export const openCallsOf = (message: ThreadMessage) =>
+  message.role === "assistant"
+    ? message.content.filter(
+        (part): part is ToolCallMessagePart =>
+          part.type === "tool-call" && part.result === undefined,
+      )
+    : [];
 ```
 
-`add()` in an `AttachmentAdapter` returns a `PendingAttachment` (`status.type` is `"requires-action"`, or `"running"` with an optional `progress` while an async generator streams upload progress); `send()` returns a `CompleteAttachment` carrying the final `content`. See [adapters.md](./adapters.md).
+| `type` | In | Main fields |
+| --- | --- | --- |
+| `text` | user, assistant, system | `text` |
+| `reasoning` | assistant | `text` |
+| `tool-call` | assistant | `toolCallId`, `toolName`, `args`, `argsText`, `result`, `isError`, `artifact`, `approval`, `interrupt`, `messages` |
+| `source` | assistant | `sourceType` (`"url"` or `"document"`), `id`, `url`, `title` |
+| `file` | user, assistant | `data` (URL or base64), `mimeType`, `filename` |
+| `image` | user, assistant | `image` (URL or data URL), `filename` |
+| `data` | user, assistant | `name`, `data`. In `ThreadMessageLike`, `{ type: "data-chart", data }` becomes `{ type: "data", name: "chart", data }`. |
+| `generative-ui` | assistant | `spec` |
 
-## RuntimeCapabilities
+- Text, reasoning, file, image and data parts accept an `id` that keeps a part's identity when parts are reordered.
+- `argsText` is the raw JSON the model wrote and is required on a tool call you build as a `ThreadMessage` part. While arguments stream, `args` is a partial parse, so any field may be missing.
+- `isPreliminary` marks a `result` that will still change.
+- User attachments are in `message.attachments`, not in `content`. Each has its own `content` parts.
 
-```typescript
-// from "@assistant-ui/core"
-interface RuntimeCapabilities {
-  switchToBranch: boolean;
-  switchBranchDuringRun: boolean;
-  edit: boolean;
-  reload: boolean;
-  delete: boolean;
-  cancel: boolean;
-  refetchThread: boolean;
-  unstable_copy: boolean;
-  speech: boolean;
-  dictation: boolean;
-  voice: boolean;
-  attachments: boolean;
-  feedback: boolean;
-  queue: boolean;
-}
-```
+## Status
 
-Read the resolved set with `useAuiState((s) => s.thread.capabilities)`. Field names are `unstable_copy` and `speech`, not `copy` and `speak`. Runtimes derive nearly every field from what you supply (a callback on `ExternalStoreRuntime`, an adapter); `unstable_copy` is the one flag `ExternalStoreRuntime` lets you force off via `unstable_capabilities: { copy: false }`, and `switchBranchDuringRun` is always `false`. `refetchThread` reports whether `aui.threads.reloadMainThread()` refreshes the open thread in place; see [runtime-concepts.md](./runtime-concepts.md).
+Only assistant messages carry `status`.
 
-## Thread list item state
+| `status.type` | `reason` | Meaning |
+| --- | --- | --- |
+| `running` | | Still being generated |
+| `requires-action` | `tool-calls`, `interrupt` | Waiting for a tool result, an approval or human input |
+| `complete` | `stop`, `unknown` | Finished |
+| `incomplete` | `cancelled`, `error`, `length`, `content-filter`, `tool-calls`, `other` | Ended early; `error` holds the cause for `error` |
 
-```typescript
-interface ThreadListItemState {
-  id: string;
-  title?: string;
-  status: "archived" | "regular" | "new" | "deleted";
-  remoteId?: string;
-  externalId?: string;
-  custom?: Record<string, unknown>; // arbitrary per-thread metadata set by remote runtimes
-}
-```
+A part's status uses the same `type` values. A text or reasoning part is `running` only while it is the last part of a running message, so an empty part placed after it ends its streaming state.
 
-## ChatModelRunResult and ChatModelRunOptions
+## Metadata
 
-Used by a `LocalRuntime` `ChatModelAdapter.run`, returned once or yielded repeatedly while streaming. All fields are optional; yield the full cumulative content each time, not a delta.
+`metadata.custom` is a `Record<string, unknown>` for your own data, on every role. `metadata.steps`, `metadata.timing` and `metadata.submittedFeedback` belong to assistant messages. `metadata.modality` is `"voice"` for a spoken turn. Messages with `metadata.isOptimistic` are placeholders and should not be stored.
 
-```typescript
-interface ChatModelRunResult {
-  content?: readonly MessagePart[];
-  status?: MessageStatus;
-  metadata?: Record<string, unknown>;
-}
+## Attachments
 
-async function* run({ messages }: ChatModelRunOptions) {
-  yield { content: [{ type: "text", text: "Hello " }] };
-  yield { content: [{ type: "text", text: "Hello world!" }] };
-}
-```
-
-See [local-runtime.md](./local-runtime.md) for the full `ChatModelAdapter` and `ChatModelRunOptions` reference.
-
-## Related
-
-- [state-hooks.md](./state-hooks.md) -- the live reactive `s.thread`, `s.message`, and `s.composer` shapes these types compose into
-- [adapters.md](./adapters.md) -- `AttachmentAdapter`, `SpeechSynthesisAdapter`, `DictationAdapter`, `FeedbackAdapter` contracts
-- [../../tools/SKILL.md](../../tools/SKILL.md) -- `ToolCallMessagePartProps` and the tool rendering type surface
+`Attachment` is `PendingAttachment | CompleteAttachment`. A pending one has a `file` and a `status` of `running` with `progress`, `requires-action`, or `incomplete`. A complete one has `status` `{ type: "complete" }` and the `content` parts that reach the model. `type` is `"image"`, `"document"`, `"file"` or any string of your own.

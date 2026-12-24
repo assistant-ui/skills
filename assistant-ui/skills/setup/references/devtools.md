@@ -1,18 +1,12 @@
 # DevTools
 
-`@assistant-ui/react-devtools` inspects assistant-ui state, context, and events in the browser without `console.log`.
-
-## Install
+`@assistant-ui/react-devtools` shows the live runtime state in the browser. Reach for it when a message, tool or instruction is not where you expect it, before adding `console.log` calls. It is for React on the web.
 
 ```bash
 npm install @assistant-ui/react-devtools
 ```
 
-Peer-depends on `@assistant-ui/react` `^0.15.0` and `@assistant-ui/tap` `^0.9.0`; it reads from the same Assistant API context, so it only works inside a runtime provider.
-
-## Mount
-
-```tsx
+```tsx title="app/assistant.tsx"
 "use client";
 
 import { AssistantRuntimeProvider } from "@assistant-ui/react";
@@ -20,31 +14,52 @@ import { useChatRuntime } from "@assistant-ui/ai-sdk";
 import { DevToolsModal } from "@assistant-ui/react-devtools";
 import { Thread } from "@/components/assistant-ui/elements/thread.aui";
 
-export function AssistantApp() {
+export function Assistant() {
   const runtime = useChatRuntime();
+
   return (
     <AssistantRuntimeProvider runtime={runtime}>
+      <main className="h-dvh">
+        <Thread />
+      </main>
       <DevToolsModal />
-      <Thread />
     </AssistantRuntimeProvider>
   );
 }
 ```
 
-A launcher appears in the lower-right corner in development builds; the panel renders inline in an isolated shadow root. `DevToolsModal` self-guards on `process.env.NODE_ENV === "production"` (returns `null`, eliminated by dead-code elimination), so it is safe to leave mounted without a manual environment check.
+A round button appears in the bottom corner. When `NODE_ENV` is `production` the component renders nothing and never loads the panel, so it can stay in the code. It inspects every `AssistantRuntimeProvider` on the page.
 
-## Custom tabs
+| Tab | Look here when |
+| --- | --- |
+| Thread | A message, part, status or attachment looks wrong |
+| Context | The model ignores an instruction or a tool. This is what the runtime will send: `system`, tools and config |
+| Activity | You need the order of events, for example whether a run started or a tool finished |
+| Raw | You want a value's exact path for a `useAuiState` selector |
 
-Pass extra inspector tabs via `plugins`; each renders from the inspected instance's projected `state`, `logs`, `modelContext`, and `scopes`:
+If a tool is listed under Context but the model never calls it, the problem is on the server; see the gotchas in [ai-sdk.md](./ai-sdk.md#gotchas).
 
-```tsx
-import { createDevToolsPlugin, DevToolsModal } from "@assistant-ui/react-devtools";
+## Your own tab
 
-const stateTab = createDevToolsPlugin({
-  id: "my-state",
-  label: "My state",
-  Component: ({ data }) => <pre>{JSON.stringify(data.state, null, 2)}</pre>,
+`plugins` adds tabs. Each receives the inspected instance in `data`: `state`, `logs`, `modelContext` and `scopes`.
+
+```tsx title="components/chat-devtools.tsx"
+import {
+  createDevToolsPlugin,
+  DevToolsModal,
+} from "@assistant-ui/react-devtools";
+
+const events = createDevToolsPlugin({
+  id: "event-names",
+  label: "Event names",
+  Component: ({ data }) => (
+    <pre>{data.logs.map((entry) => entry.event).join("\n")}</pre>
+  ),
 });
 
-// <DevToolsModal plugins={[stateTab]} />
+const plugins = [events];
+
+export const ChatDevTools = () => <DevToolsModal plugins={plugins} />;
 ```
+
+`DevToolsPanel` renders the same panel inline, for a page of its own. Wrap it in `ShadowRoot` so its styles load and stay separate from the app's.

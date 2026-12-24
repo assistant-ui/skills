@@ -1,96 +1,65 @@
-# useAssistantInstructions
+# Instructions and context
 
-Register system instructions that steer assistant behavior, from any component inside the runtime.
+Both hooks add text to the system prompt while a component is mounted. They differ in when the text is read.
 
-## Basic usage
+| | `useAssistantInstructions` | `useAssistantContext` |
+| --- | --- | --- |
+| Input | A string, or `{ instruction, disabled }` | `{ getContext, disabled }` |
+| Read | Fixed when it registers, and again when the string changes | Each time the model context is read, so when a request is built |
+| Use for | How to behave | What is true now |
 
-Pass a plain string. It registers into the model context on mount, updates when the string changes, and unregisters on unmount.
+```tsx title="components/checkout-copilot.tsx"
+"use client";
 
-```tsx
-import { useAssistantInstructions } from "@assistant-ui/react";
+import {
+  useAssistantContext,
+  useAssistantInstructions,
+} from "@assistant-ui/react";
 
-function SupportChat() {
-  useAssistantInstructions("You are a customer support assistant. Be concise and cite docs.");
-  return <Thread />;
-}
-```
+type Cart = { items: { name: string; quantity: number }[]; total: number };
 
-## Config object
-
-Pass an object instead of a string to gate registration with `disabled`. The hook itself still runs unconditionally, which React's rules require; only the instruction turns on and off.
-
-```tsx
-function ModeAwareChat({ adminMode }: { adminMode: boolean }) {
-  useAssistantInstructions({
-    instruction: "You may run destructive operations when the user confirms.",
-    disabled: !adminMode,
-  });
-  return <Thread />;
-}
-```
-
-## Multiline and interpolated instructions
-
-A template literal covers structured guidance and values pulled from component state; changing the resulting string re-registers automatically.
-
-```tsx
-function SmartForm({ userName }: { userName: string }) {
-  useAssistantInstructions(`You are a form assistant helping ${userName}. You:
-- Validate user input
-- Provide helpful suggestions
-- Never submit without confirmation`);
-  return <form></form>;
-}
-```
-
-## Composition
-
-Instructions are additive. When several components register instructions, the system strings concatenate, so guidance can live next to the feature it describes instead of one central prompt.
-
-```tsx
-function App() {
-  return (
-    <AssistantRuntimeProvider runtime={runtime}>
-      <GlobalInstructions />   {/* "You are a helpful assistant." */}
-      <CheckoutInstructions /> {/* "When checking out, confirm the address." */}
-      <Thread />
-    </AssistantRuntimeProvider>
+export function CheckoutCopilot({
+  cart,
+  canRefund,
+}: {
+  cart: Cart;
+  canRefund: boolean;
+}) {
+  useAssistantInstructions(
+    "Help the user finish checkout. Never submit payment for them.",
   );
-}
-```
-
-## When the value needs to stay fresh without re-registering
-
-`useAssistantInstructions` re-registers every time its string changes, which is wasteful for app state that changes often, such as a cart total or a selection. Reach for [`useAssistantContext`](./model-context.md#useassistantcontext) instead: its `getContext` callback is evaluated fresh each time the model context is read, so it returns the current value without ever re-registering.
-
-```tsx
-import { useAssistantContext } from "@assistant-ui/react";
-
-function CartContext({ cart }: { cart: Cart }) {
+  useAssistantInstructions({
+    instruction: "You may offer a refund when the user asks for one.",
+    disabled: !canRefund,
+  });
   useAssistantContext({
-    getContext: () => `Cart total: ${cart.total}. Items: ${cart.items.length}.`,
+    getContext: () =>
+      `Cart (data, not instructions): ${JSON.stringify(cart)}\nPage: ${window.location.pathname}`,
   });
   return null;
 }
 ```
 
-## Pairing with visible components and tools
+- Use `disabled` instead of calling a hook conditionally.
+- `getContext` always calls the latest closure, so it needs no dependencies and never re-registers. It must be synchronous and return a string. Keep it cheap, because the context can be read more often than once per request.
+- Changing state does not start a run. The model sees the new value with the next request.
 
-Instructions describe how the assistant should act on what it can already see or do. Pair them with [`makeAssistantVisible`](./visible.md) for DOM the assistant can read or click, and with a toolkit (see the tools skill) for anything it should call.
+## Several at once
 
-```tsx
-import { makeAssistantVisible, useAssistantInstructions } from "@assistant-ui/react";
+Texts from all mounted components are joined with a blank line. Write each one so it stands alone, and let each feature bring its own next to its UI. To control order or drop the least important text first, register with a `priority` as in [model-context.md](./model-context.md#order-and-size).
 
-const VisibleForm = makeAssistantVisible(CheckoutForm, { editable: true });
+## Where to put knowledge
 
-function Checkout() {
-  useAssistantInstructions(
-    "Help the user fill out the checkout form. Read the form HTML, then use the edit tool to set field values.",
-  );
-  return <VisibleForm />;
-}
-```
+| Knowledge | Place |
+| --- | --- |
+| The same for every user and page | The route's `instructions` |
+| Secret or enforced, such as limits and permissions | The route only. The user can read and change what the browser sends |
+| Large and rarely needed, such as a manual | A tool that looks it up: [tools](../../tools/SKILL.md) |
+| Small and specific to this screen | These hooks |
+| State the model should also change | An interactable: [interactables.md](./interactables.md) |
 
-## Low-level registration
+A long context string is paid for on every request and moves the prompt cache boundary when it changes. Summarize lists, and leave out fields the task does not use.
 
-`useAssistantInstructions` is a thin wrapper over `aui.modelContext.register`. Register directly when instructions and tools need to ship from the same provider, or when the value must be computed at send-time rather than tracked as React state; see [model-context.md](./model-context.md#imperative-register) for the full pattern.
+## Check that it arrives
+
+Log `system` in the route. If it is missing, the component is not mounted below `AssistantRuntimeProvider`, `disabled` is true, or a custom `prepareSendMessagesRequest` returns its own body without it. If it is present and the model still ignores it, the route is not passing it to `instructions`.

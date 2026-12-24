@@ -1,93 +1,107 @@
-# assistant-ui Packages
+# Published packages
 
-Check the current version with `npm view <package> version`. Every published package exposes only the `latest` dist-tag, so install from `latest`. Monorepo-only packages (`@assistant-ui/ui`, `@assistant-ui/x-*`, `@assistant-ui/vue`, `@assistant-ui/svelte`) are not on npm; `@assistant-ui/ui` is the source of the elements catalog that the CLI copies into your project.
+Install from the `latest` tag and keep all `@assistant-ui/*` packages in step: `npx assistant-ui@latest update` moves them together. Most apps need only the first group and one adapter.
+
+## Contents
+
+- [Common combinations](#common-combinations)
+- [Core](#core)
+- [Backend adapters](#backend-adapters)
+- [Platforms and build plugins](#platforms-and-build-plugins)
+- [Rendering and input](#rendering-and-input)
+- [Cloud, MCP, and tooling](#cloud-mcp-and-tooling)
+- [Requirements](#requirements)
+
+## Common combinations
+
+| App | Packages |
+| --- | --- |
+| Next.js with the AI SDK | `@assistant-ui/react`, `@assistant-ui/ai-sdk`, `ai`, a provider such as `@ai-sdk/openai` |
+| The same with `"use generative"` toolkits | Add `@assistant-ui/next`, or `@assistant-ui/vite` for Vite and TanStack Start |
+| LangGraph or LangChain | `@assistant-ui/react` with `@assistant-ui/react-langchain` or `@assistant-ui/react-langgraph` |
+| Your own backend | `@assistant-ui/react`, and `assistant-stream` on a TypeScript server |
+| Expo | `@assistant-ui/react-native`, `@assistant-ui/ai-sdk`, `@assistant-ui/metro` |
+| Terminal | `@assistant-ui/react-ink`, `@assistant-ui/react-ink-markdown` |
+| Vue or Nuxt, Solid, Svelte or SvelteKit | `@assistant-ui/vue`, `@assistant-ui/solid` or `@assistant-ui/svelte`, with `@assistant-ui/ai-sdk`, `ai` and `react` |
 
 ## Core
 
-| Package | Notes |
-|---------|-------|
-| `@assistant-ui/react` | Primitives, hooks, runtimes, `AssistantRuntimeProvider`, toolkit authoring; 0.15.x |
-| `@assistant-ui/core` | Framework-neutral runtime, adapters, and store entries shared by every binding |
-| `@assistant-ui/store` | `AuiConfig`, `AuiProvider`, `useAui`, `useAuiState`, `useAuiEvent`, `Derived` |
-| `@assistant-ui/tap` | Reactive resources behind the store (`withKey`, `createTapRoot`) |
-| `assistant-stream` | Streaming protocol, encoders and decoders, `assistant-stream/resumable` |
-| `assistant-cloud` | Assistant Cloud client (`AssistantCloud`, persistence helpers, run telemetry) |
-| `assistant-ui` | The CLI: `create`, `init`, `add`, `update`, `upgrade`, `codemod`, `doctor`, `info`, `mcp`, `agent` |
-| `create-assistant-ui` | `npm create assistant-ui` entry point |
+| Package | Use it for |
+| --- | --- |
+| `@assistant-ui/react` | Primitives, hooks, core runtimes, providers, toolkits. Every React web app |
+| `@assistant-ui/core` | The runtime shared by all platforms. Import it directly only when you write an adapter |
+| `@assistant-ui/store` | `AuiConfig`, `AuiProvider`, `useAui`. Import it directly only when you write a scope |
+| `@assistant-ui/tap` | The reactive resources under the store, for scope authors |
+| `assistant-stream` | Streaming protocols, encoders, resumable streams on a server |
+| `assistant-ui` | The CLI. Run it with `npx`, do not install it |
+
+`@assistant-ui/core`, `store` and `tap` come with the platform package. If the app imports one directly, list it in `package.json` and update it together with the rest.
 
 ## Backend adapters
 
-| Package | Hook | Notes |
-|---------|------|-------|
-| `@assistant-ui/ai-sdk` | `useChatRuntime`, `useAISDKRuntime` | AI SDK v7 (`ai@^7`, `@ai-sdk/react@^4`); also `AISDKChat`, `AISDKThreads`, `AISDKToolkit`, `frontendTools`, `injectQuoteContext`, `useThreadTokenUsage`, resumable stream helpers |
-| `@assistant-ui/react-ai-sdk` | same | Re-exports `@assistant-ui/ai-sdk`; keep it only in existing installs |
-| `@assistant-ui/react-langgraph` | `useLangGraphRuntime` | LangGraph server streaming, interrupts, agent state, `ui_message` generative UI |
-| `@assistant-ui/react-langchain` | `useStreamRuntime` | LangChain `useStream` adapter, subgraphs and subagents; the `langchain` CLI template |
-| `@assistant-ui/react-google-adk` | `useAdkRuntime` | Google ADK sessions, tool confirmations, auth requests |
-| `@assistant-ui/react-a2a` | `useA2ARuntime` | Agent-to-Agent protocol, tasks and artifacts |
-| `@assistant-ui/react-ag-ui` | `useAgUiRuntime` | AG-UI protocol, shared state, interrupts, subagent lifecycle, A2UI actions |
-| `@assistant-ui/eve` | `useEveAgentRuntime` | Eve agents; the `eve` CLI template |
-| `@assistant-ui/react-opencode` | `useOpenCodeRuntime` | OpenCode sessions, permissions, questions |
-| `@assistant-ui/react-pi` | `usePiRuntime` | Pi coding agent sessions |
-| `@assistant-ui/react-data-stream` | `useDataStreamRuntime` | AI SDK v4 data stream protocol (legacy) |
-| `@assistant-ui/cloud-ai-sdk` | Deprecated | Use the `cloud` option of `useChatRuntime` or `AISDKThreads({ cloud })`; see [Migrate from Cloud AI SDK](https://www.assistant-ui.com/docs/cloud/migrate-cloud-ai-sdk) |
+| Package | Hook |
+| --- | --- |
+| `@assistant-ui/ai-sdk` | `useChatRuntime`, `useAISDKRuntime` |
+| `@assistant-ui/react-langgraph` | `useLangGraphRuntime` |
+| `@assistant-ui/react-langchain` | `useStreamRuntime` |
+| `@assistant-ui/react-google-adk` | `useAdkRuntime` |
+| `@assistant-ui/react-a2a` | `useA2ARuntime` |
+| `@assistant-ui/react-ag-ui` | `useAgUiRuntime` |
+| `@assistant-ui/eve` | `useEveAgentRuntime` |
+| `@assistant-ui/flue` | `useFlueRuntime` |
+| `@assistant-ui/react-opencode` | `useOpenCodeRuntime` |
+| `@assistant-ui/react-pi` | `usePiRuntime` |
+| `@assistant-ui/react-data-stream` | `useDataStreamRuntime` |
 
-Claude Managed Agents, Mastra, Cloudflare Agents, and AI gateways need no adapter package; see the setup skill.
+Mastra, Cloudflare Agents, the OpenAI Agents SDK, Pydantic AI, and Claude Managed Agents have no package of their own. [setup](../../setup/SKILL.md) has a guide for each.
 
-## Platform bindings and build plugins
+## Platforms and build plugins
 
-| Package | Notes |
-|---------|-------|
-| `@assistant-ui/react-native` | Expo and React Native primitives, hooks, and runtimes |
-| `@assistant-ui/react-ink` | Terminal (Ink) primitives, hooks, and runtimes |
-| `@assistant-ui/react-ink-markdown` | Markdown rendering for the terminal |
-| `@assistant-ui/next` | `withAui()` Next.js config wrapper for `"use generative"` |
-| `@assistant-ui/vite` | `aui()` Vite plugin for `"use generative"` |
-| `@assistant-ui/metro` | `withAui()` Metro config wrapper for `"use generative"` |
+| Package | Use it for |
+| --- | --- |
+| `@assistant-ui/react-native` | iOS and Android, Expo or bare |
+| `@assistant-ui/react-ink`, `@assistant-ui/react-ink-markdown` | Terminal chat and Markdown in it |
+| `@assistant-ui/vue` | Vue 3.5 and Nuxt |
+| `@assistant-ui/solid` | Solid 2 |
+| `@assistant-ui/svelte` | Svelte 5.29 or newer, and SvelteKit |
+| `@assistant-ui/vscode` | A chat inside a VS Code extension webview |
+| `@assistant-ui/next`, `@assistant-ui/vite`, `@assistant-ui/metro` | The compiler for `"use generative"` files |
 
-## Rendering
+## Rendering and input
 
-| Package | Notes |
-|---------|-------|
-| `@assistant-ui/react-markdown` | `MarkdownTextPrimitive`, math delimiter helpers, `unstable_memoizeMarkdownComponents` |
-| `@assistant-ui/react-streamdown` | `StreamdownTextPrimitive` with built-in Shiki, KaTeX, Mermaid, block streaming |
-| `@assistant-ui/react-syntax-highlighter` | Prism-based highlighter adapters |
-| `@assistant-ui/generative-ui` | React-free tree types and tokens; `/react` exports `JSONGenerativeUI` and the default component vocabulary; `/slack`, `/teams`, and `/a2ui` export converters |
-| `@assistant-ui/react-lexical` | Lexical composer input with directive chips (mentions, slash commands) |
-| `@assistant-ui/react-hook-form` | `useAssistantForm` for React Hook Form |
-| `safe-content-frame` | Sandboxed iframe for untrusted HTML (used by MCP Apps and artifacts) |
-| `heat-graph` | Headless activity heatmap |
-| `tw-shimmer` | Tailwind v4 shimmer plugin used by the elements |
-| `tw-glass` | Tailwind v4 glass refraction plugin |
+| Package | Use it for |
+| --- | --- |
+| `@assistant-ui/react-markdown` | Markdown in messages; installed by the `markdown-text` element |
+| `@assistant-ui/react-streamdown` | Markdown through Streamdown, with code, math and Mermaid plugins |
+| `@assistant-ui/react-syntax-highlighter` | Prism highlighting for `react-markdown` |
+| `@assistant-ui/react-lexical` | A rich composer input with chips for mentions |
+| `@assistant-ui/generative-ui` | Interfaces composed by the model, plus Slack and Teams output |
+| `generative-frame` | Widgets in HTML and SVG that the model writes, in a sandboxed frame |
+| `safe-content-frame` | The sandboxed frame on its own, for any untrusted HTML |
+| `@assistant-ui/react-hook-form` | Forms that the assistant can fill in |
+| `@assistant-ui/trajectory` | Parsing and rendering transcripts of coding agents |
+| `tw-shimmer`, `heat-graph` | A Tailwind shimmer utility and an activity heatmap |
 
-Existing imports from `@assistant-ui/react-generative-ui` keep working because that shell re-exports `@assistant-ui/generative-ui`.
+Styled components are not a package. They are copied into the project as source; see [elements](../../elements/SKILL.md).
 
-## Tooling and integrations
+## Cloud, MCP, and tooling
 
-| Package | Notes |
-|---------|-------|
-| `@assistant-ui/react-mcp` | User-managed MCP servers: connectors, OAuth, elicitation, `McpManagerResource` |
-| `@assistant-ui/react-devtools` | DevTools panel and modal |
-| `@assistant-ui/react-o11y` | Headless span and trace primitives |
-| `@assistant-ui/mcp-docs-server` | Local stdio proxy to the hosted docs MCP server at `https://www.assistant-ui.com/mcp` |
-| `@assistant-ui/agent-launcher` | Launches Claude Code with the assistant-ui skills (`assistant-ui agent`) |
+| Package | Use it for |
+| --- | --- |
+| `assistant-cloud` | The Assistant Cloud client. React apps get it through `@assistant-ui/react` as `AssistantCloud`; add the package for server code |
+| `@assistant-ui/react-mcp` | A settings screen where users connect their own MCP servers |
+| `@assistant-ui/react-devtools` | A panel that shows runtime state and events in development |
+| `@assistant-ui/react-o11y` | Primitives for trace and span views |
+| `@assistant-ui/variants` | Comparing design options inside the running page during development |
+| `@assistant-ui/mcp-docs-server` | A stdio proxy to the docs MCP server, for editors that cannot use a URL |
 
-## Package selection
+The docs MCP server itself needs no install: `https://www.assistant-ui.com/mcp`.
 
-| Scenario | Packages |
-|----------|----------|
-| Next.js + AI SDK | `@assistant-ui/react`, `@assistant-ui/ai-sdk`, `ai@^7`, `@ai-sdk/react@^4`, a provider such as `@ai-sdk/openai` |
-| LangGraph | `@assistant-ui/react`, `@assistant-ui/react-langgraph` (or `@assistant-ui/react-langchain` for `useStream`) |
-| Custom backend | `@assistant-ui/react`, `assistant-stream` |
-| Markdown | `@assistant-ui/react-markdown` (or `@assistant-ui/react-streamdown`) plus the `markdown-text` element |
-| Toolkits with `"use generative"` | `@assistant-ui/next`, `@assistant-ui/vite`, or `@assistant-ui/metro` |
-| Expo / React Native | `@assistant-ui/react-native`, `@assistant-ui/ai-sdk`, `@assistant-ui/metro` |
-| Terminal | `@assistant-ui/react-ink`, `@assistant-ui/react-ink-markdown`, `@assistant-ui/ai-sdk` |
-| Persistence | `assistant-cloud` |
+## Requirements
 
-## Version compatibility
+- React 18 or 19 on the web. `@assistant-ui/react-ink` needs React 19.
+- `@assistant-ui/ai-sdk` needs `ai@^7.0.101`, which needs Node.js 22 or later.
+- `@assistant-ui/generative-ui` needs Zod 4 for its component library and tools.
+- One copy each of `@assistant-ui/core`, `store` and `tap`. `npx assistant-ui@latest doctor` reports duplicates.
 
-- `@assistant-ui/react` requires React 18 or 19.
-- `@assistant-ui/ai-sdk` targets AI SDK v7 (`ai@^7`, `@ai-sdk/react@^4`). Older AI SDK majors use pinned `@assistant-ui/react-ai-sdk` releases (`1.3.x` for `ai@^6`, `1.1.x` for `ai@^5`) or `@assistant-ui/react-data-stream` for `ai@^4`; see the update skill.
-- AI SDK accepts Zod 3.25+ and Zod 4.
-- Node.js 24 is required only to build the monorepo; apps follow their framework's requirement.
+Older majors and retired packages are covered in [update](../../update/SKILL.md).

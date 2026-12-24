@@ -1,107 +1,100 @@
-# Markdown text
+# Building on MarkdownTextPrimitive
 
-Use the `markdown-text` element when an assistant text part needs headings, tables, links, lists, fenced code, a language label, and a copy control. It is a runtime renderer, not a controlled markdown component: it reads the active message part through `MarkdownTextPrimitive`.
-
-## Install and place it
+`MarkdownTextPrimitive` from `@assistant-ui/react-markdown` wraps `react-markdown`: it reads the text part, reveals it smoothly, parses it, and renders tags with your components. The installed `MarkdownText` is one configuration of it. Use the primitive for your own.
 
 ```bash
-npx assistant-ui@latest add markdown-text
+npm install @assistant-ui/react-markdown remark-gfm
 ```
 
-The installer writes `components/assistant-ui/elements/markdown-text.tsx`. Wire its `MarkdownText` export into only the text part branch.
-
-```tsx
+```tsx title="components/plain-markdown.tsx"
 "use client";
 
-import { MessagePrimitive } from "@assistant-ui/react";
-import { MarkdownText } from "@/components/assistant-ui/elements/markdown-text";
-
-export function AssistantMessage() {
-  return (
-    <MessagePrimitive.Root>
-      <MessagePrimitive.Parts>
-        {({ part }) => (part.type === "text" ? <MarkdownText /> : null)}
-      </MessagePrimitive.Parts>
-    </MessagePrimitive.Root>
-  );
-}
-```
-
-The `Thread` element already owns this composition. Add a separate renderer only for a custom message layout.
-
-## Build directly on MarkdownTextPrimitive
-
-Use the primitive when the installed component needs a different component map or parser configuration. It reads the active text part, applies `preprocess`, optionally smooths the stream, and parses the resulting text. It has no `children` prop for markdown text.
-
-```tsx
-"use client";
-
+import "@assistant-ui/react-markdown/styles/dot.css";
 import {
+  type CodeHeaderProps,
   MarkdownTextPrimitive,
-  unstable_memoizeMarkdownComponents,
+  memoizeMarkdownComponents,
   useIsMarkdownCodeBlock,
 } from "@assistant-ui/react-markdown";
+import type { ComponentProps } from "react";
 import remarkGfm from "remark-gfm";
 
-const components = unstable_memoizeMarkdownComponents({
-  code: function Code({ children, ...props }) {
-    const isCodeBlock = useIsMarkdownCodeBlock();
-    return (
-      <code data-code-block={isCodeBlock || undefined} {...props}>
-        {children}
-      </code>
-    );
-  },
-});
+function Code({ className, ...props }: ComponentProps<"code">) {
+  const isBlock = useIsMarkdownCodeBlock();
+  return <code className={isBlock ? className : "inline-code"} {...props} />;
+}
 
-export function MarkdownText() {
+function CodeHeader({ language, code }: Omit<CodeHeaderProps, "node">) {
+  return (
+    <div className="code-header">
+      <span>{language}</span>
+      <button type="button" onClick={() => navigator.clipboard.writeText(code)}>
+        Copy
+      </button>
+    </div>
+  );
+}
+
+const components = memoizeMarkdownComponents({ code: Code, CodeHeader });
+
+export function PlainMarkdown() {
   return (
     <MarkdownTextPrimitive
-      remarkPlugins={[remarkGfm]}
       className="aui-md"
+      remarkPlugins={[remarkGfm]}
       components={components}
     />
   );
 }
 ```
 
-`unstable_memoizeMarkdownComponents` memoizes each entry against its parsed node. Use it for a stable custom map rather than recreating raw tag components during a stream. `useIsMarkdownCodeBlock()` is `true` only under a fenced code block, so inline code can receive a different presentation without guessing from a class name.
+Tables, task lists and strikethrough need `remark-gfm`. Every `react-markdown` option except `children` passes through, including `rehypePlugins`, `urlTransform` and `skipHtml`.
 
-## Configure code slots
+## Components
 
-The `components` map accepts normal `react-markdown` tag renderers as well as `SyntaxHighlighter` and `CodeHeader`. A fenced code block sends its parsed `language`, raw `code`, `node`, and the current `Pre` and `Code` components to `SyntaxHighlighter`. `CodeHeader` receives `language`, `code`, and `node`.
+- Keys are HTML tag names, plus `SyntaxHighlighter` and `CodeHeader` for fenced code. `CodeHeader` gets `language` and `code` and renders above the block; by default there is none.
+- `useIsMarkdownCodeBlock()` tells a fenced block from inline code. Do not guess from `className`: a fence without a language has none.
+- `memoizeMarkdownComponents` lets finished paragraphs skip rendering while the text grows. Its components re-render only when their own markdown changes and do not receive `node`. If one depends on changing app state, read that with a hook inside the component.
+- Create the map at module level. It produces new component types on every call, and a new type remounts the content.
 
-`componentsByLanguage` overrides either slot for one fence language. Use this for Mermaid without changing the highlighter for TypeScript, Python, or ordinary plain text.
+## Links and images
 
-```tsx
+`react-markdown` already drops unsafe schemes such as `javascript:`. The primitive still loads any image that the model names, which tells that host the chat was opened and can carry data in the URL. Restrict it with `urlTransform`:
+
+```tsx title="components/safe-markdown.tsx"
+"use client";
+
 import { MarkdownTextPrimitive } from "@assistant-ui/react-markdown";
-import { MermaidDiagram } from "@/components/assistant-ui/elements/mermaid-diagram.aui";
+import { defaultUrlTransform } from "react-markdown";
 
-export function MarkdownText() {
-  return (
-    <MarkdownTextPrimitive
-      componentsByLanguage={{
-        mermaid: { SyntaxHighlighter: MermaidDiagram },
-      }}
-    />
-  );
+const onlyOwnImages = (url: string, key: string) =>
+  key === "src" && !url.startsWith("https://cdn.example.com/")
+    ? ""
+    : defaultUrlTransform(url);
+
+export function SafeMarkdown() {
+  return <MarkdownTextPrimitive urlTransform={onlyOwnImages} />;
 }
 ```
 
-See [syntax-highlighting.md](./syntax-highlighting.md) for the regular highlighter slots and [latex-mermaid.md](./latex-mermaid.md) for the Mermaid renderer.
+`MarkdownText` has this built in: same-page paths load, listed `imageOrigins` load, and any other image becomes a button that names the host and loads on click. An entry is a full origin, `https://cdn.example.com`; `["*"]` allows all.
 
-## Streaming and deferred parsing
+## Smoothing and speed
 
-`smooth` defaults to `true` and accepts either a boolean or a smooth-options object. It reveals text at a controlled rate and automatically respects reduced-motion preferences. Set `smooth={false}` when the renderer should show each received update immediately.
+| Prop | Default | Use |
+| --- | --- | --- |
+| `smooth` | `true` | Reveals text gradually. `false` shows each update at once; an object tunes it (`drainMs`, `maxCharIntervalMs`, `maxCharsPerFrame`, `minCommitMs`) |
+| `defer` | `false` | Parses at low priority, so typing and scrolling stay responsive. Steps may be skipped under load; the final text always renders |
 
-`defer` defaults to `false`. With `defer`, React uses a deferred value for parsing and rendering, so input and scrolling can stay responsive while a long message grows. Intermediate markdown states may be skipped, but the final message renders. Choose this at mount time and keep it fixed, because changing it selects a different renderer component and remounts the parsed tree.
+`MarkdownText` sets `defer` and keeps smoothing on, and exposes neither as a prop, so change them in the file.
 
-```tsx
-<MarkdownTextPrimitive defer smooth={false} />
-```
+If long answers are slow, take these in order:
 
-`containerProps` forwards props to the root container, and `containerComponent` replaces its default `div`. The primitive places the text part's smooth status in `data-status` on that container.
+1. Turn on `defer`.
+2. Set `smooth={{ minCommitMs: 50 }}`. The reveal keeps moving, but the markdown is parsed at most every 50 ms.
+3. Make sure the component map is created once.
+4. Switch to [Streamdown](./streamdown.md), which parses block by block.
 
-## Boundaries
+## The container
 
-`MarkdownTextPrimitive` parses a message part. For a string outside an assistant message part, render `react-markdown` directly. For a renderer that owns block-based streaming, incomplete-markdown repair, and optional plugin features, use `StreamdownTextPrimitive` from [streamdown.md](./streamdown.md) instead.
+`className`, `containerProps` and `containerComponent` shape the wrapper, a `div` by default. Its `data-status` is `running` until the reveal has caught up, then `complete` or `incomplete`. Style the streaming state with it, for example `[data-status="running"]`.

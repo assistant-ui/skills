@@ -1,220 +1,155 @@
-# Runtime Concepts
+# Runtime concepts
 
-Cross-cutting runtime concepts: the `unstable_` stability policy, how the runtimes layer, state-streaming custom agents, refetching the open thread, the send-rejection error type, and message timing.
+How the pieces fit, and what an app sees while a reply runs, stops, or breaks off.
 
 ## Contents
 
-- [The unstable_ stability policy](#the-unstable_-stability-policy)
-- [Runtime layering: LocalRuntime vs ExternalStoreRuntime](#runtime-layering-localruntime-vs-externalstoreruntime)
-- [useAssistantTransportRuntime (state-streaming agents)](#useassistanttransportruntime-state-streaming-agents)
-- [Reading agent state and sending commands](#reading-agent-state-and-sending-commands)
-- [Typing agent state](#typing-agent-state)
-- [Refetching the open thread](#refetching-the-open-thread)
-- [MessageNotSentError](#messagenotsenterror)
-- [Message timing (experimental)](#message-timing-experimental)
-- [Supplying timing manually](#supplying-timing-manually)
+- [Runtime object and client](#runtime-object-and-client)
+- [Provider layout](#provider-layout)
+- [Capabilities](#capabilities)
+- [Sending and running](#sending-and-running)
+- [Message tree and branches](#message-tree-and-branches)
+- [Run state and cancelling](#run-state-and-cancelling)
+- [Interrupted and resumable runs](#interrupted-and-resumable-runs)
+- [Holding on to one thread](#holding-on-to-one-thread)
+- [Refreshing the open thread](#refreshing-the-open-thread)
+- [unstable_ names](#unstable_-names)
 
-## The unstable_ stability policy
+## Runtime object and client
 
-APIs prefixed with `unstable_` are publicly exported and meant to be built against, but their signature, naming, semantics, and return shape may change in any release, including patch releases. They carry no semver guarantees, so a breaking change can land in a patch or minor, not only a major.
+A runtime hook returns an `AssistantRuntime`. You hand it to the provider and rarely touch it again. Below the provider, components use the client from `useAui()`, whose scopes (`threads`, `threadListItem`, `thread`, `message`, `composer` and others) resolve to whatever surrounds the component.
 
-```ts
-import { unstable_createMessageConverter as createMessageConverter } from "@assistant-ui/react";
-```
+| | `runtime` object | `aui` client |
+| --- | --- | --- |
+| Where you have it | In the component that calls the runtime hook | In every component under the provider |
+| Reading state | `runtime.thread.getState()`, a plain snapshot | `useAuiState((s) => s.thread.isRunning)`, reactive |
+| Knows the current message or list row | No | Yes, from where the component renders |
+| Thread list actions | Return promises you can await | Typed as `void`; a failure is logged to the console |
 
-When an API stabilizes, the prefix is dropped (`unstable_foo` becomes `foo`). The old name is kept as a deprecated alias for at least one minor cycle, and the changelog notes the transition.
+Use the client by default. Use the runtime object to await a switch or a rename, or to keep hold of one particular thread.
 
-Recommended practices when consuming an `unstable_` API:
+The two `getState()` results have different types; see [types](./types.md).
 
-- Pin your dependency range so an automatic update cannot rewrite the contract under you.
-- Isolate the call site behind a thin wrapper, so an upstream rename touches one file.
-- Expect renames or removals at stabilization time.
+## Provider layout
 
-Currently unstable exports relevant to the runtime: `unstable_createMessageConverter` and `unstable_humanToolNames` (`@assistant-ui/react`), `unstable_capabilities` on `ExternalStoreRuntime`, `unstable_onBranchChange`, `unstable_Provider` and `unstable_useAdapters` on thread-list adapters, and the `unstable_state`, `unstable_annotations`, `unstable_data` message metadata fields plus the `unstable_assistantMessageId` / `unstable_threadId` / `unstable_parentId` / `unstable_getMessage` fields on `ChatModelRunOptions`.
+- Put `AssistantRuntimeProvider` above everything that shows chat state, including a header or a sidebar outside `Thread`.
+- One provider is one runtime. Two chats on a page that should not share a conversation need two providers.
+- Extra scopes go in the provider's `config`, built with `AuiConfig({ ... })`. The runtime adds its own `threads`, `thread`, `threadListItem`, `composer`, `modelContext` and `suggestions` next to them.
+- The runtime provider isolates: it does not inherit scopes from an `AuiProvider` above it, and says nothing about it. Nest `<AuiProvider extends={aui} config={config}>` inside instead.
+- A nested scope replaces the outer one of the same name for its subtree. Everything else is inherited.
+- `extends={null}` starts an empty client on purpose, for example for a preview that must not reach the surrounding chat.
+- A config is plain data. It may be a module constant or built on every render; state inside its scopes survives either way.
 
-## Runtime layering: LocalRuntime vs ExternalStoreRuntime
+## Capabilities
 
-`ExternalStoreRuntime` is the lower-level runtime. You own the message array and `isRunning` flag, and implement `onNew`, `onEdit`, `onReload`, and friends against whatever store you already use. assistant-ui reads from your store and never holds its own copy. See [external-store.md](./external-store.md).
+`s.thread.capabilities` says what the current runtime can do. Primitives and installed elements read it to disable or hide controls, so a missing button usually means a missing adapter or handler.
 
-```tsx
-const runtime = useExternalStoreRuntime({
-  messages,
-  isRunning,
-  onNew: async (message) => { /* you mutate your store */ },
-});
-```
+| Flag | `useLocalRuntime` | `useExternalStoreRuntime` |
+| --- | --- | --- |
+| `edit`, `reload`, `cancel` | Always | `onEdit`, `onReload`, `onCancel` |
+| `switchToBranch` | Always | `setMessages` |
+| `switchBranchDuringRun` | Always | Never |
+| `delete` | When the history adapter has `delete` | `onDelete` or `setMessages` |
+| `attachments`, `speech`, `dictation`, `voice`, `feedback` | The adapter of that name | The adapter of that name |
+| `queue` | `unstable_enableMessageQueue` | `queue` |
+| `answerToolCall` | Always | `onAddToolResult`, `onResumeToolCall`, `onRespondToToolApproval` or `unstable_enableToolInvocations` |
+| `refetchThread` | Never | `onRefetchThread` |
 
-`LocalRuntime` sits above it: assistant-ui owns the message store, branching, and run lifecycle, and you implement only a `ChatModelAdapter.run` that returns or yields `ChatModelRunResult` chunks. The adapter is the first positional argument, not a nested `model` option. Edit, reload, branch switching, and cancellation come for free. See [local-runtime.md](./local-runtime.md).
+## Sending and running
 
-```tsx
-const runtime = useLocalRuntime({
-  async *run({ messages, abortSignal }) {
-    yield { content: [{ type: "text", text: "..." }] };
-  },
-});
-```
+`aui.thread.append(message)` adds a message to the open thread. A string becomes a user message; the object form is `{ role, content, attachments, metadata, runConfig, parentId, startRun }`.
 
-Reach for `ExternalStoreRuntime` when an external system is the source of truth for messages; reach for `LocalRuntime` when you only need to provide a model adapter and want message management handled for you.
+- A user message starts a reply. Other roles do not. Set `startRun` to decide yourself.
+- `append` ignores what the user has typed. To send the composer's draft, call `aui.composer.send()`; to propose text, `aui.composer.setText(text)`.
+- `Send` is disabled during a run unless the runtime has a queue, but `append` is not. On `LocalRuntime` it cancels the running reply and answers the new message, so check `s.thread.isRunning` first if that is not what you want.
+- `aui.thread.startRun({ parentId })` answers again from an existing message without adding one.
+- `runConfig.custom` carries per-run settings such as a chosen model. Set it with `aui.composer.setRunConfig({ custom: { model } })` and read it in the adapter as `runConfig.custom`.
 
-## useAssistantTransportRuntime (state-streaming agents)
+## Message tree and branches
 
-`useAssistantTransportRuntime` (from `@assistant-ui/react`) connects to a custom backend agent that streams its full state, rather than a message-delta stream. It is `ExternalStoreRuntime` plus the `AssistantTransport` wire protocol (see [architecture](https://www.assistant-ui.com/docs/runtimes/concepts/architecture)). You hold the agent's state object, and a `converter` projects that state into thread messages on every update.
+Messages form a tree. `s.thread.messages` is the path from the root to the selected leaf. Editing a user message or regenerating a reply adds a sibling, so `s.message.branchCount` goes above 1 and `BranchPickerPrimitive` becomes useful. `parentId: null` means a new root, while leaving `parentId` out of `append` means the end of the current path.
 
-```tsx
-import { useAssistantTransportRuntime, AssistantRuntimeProvider } from "@assistant-ui/react";
+`aui.thread.export()` returns the whole tree as `{ headId, messages: [{ parentId, message }] }`, which `aui.thread.import()` accepts. Dates become strings in JSON, so turn `message.createdAt` back into a `Date` before importing.
 
-const runtime = useAssistantTransportRuntime({
-  initialState: { messages: [] },
-  api: "http://localhost:8010/assistant",
-  converter,
-  headers: async () => ({ Authorization: "Bearer token" }),
-  onError: (error, { updateState }) => {
-    updateState((s) => ({ ...s, lastError: error.message }));
-  },
-});
-```
+## Run state and cancelling
 
-Key options: `initialState`, `api`, `converter` (projects your state to `{ messages, isRunning, state? }`), `resumeApi` for reconnect, `protocol` (`"data-stream" | "assistant-transport"`), `headers`, `body`, `capabilities` (`{ edit?: boolean }`, editing is disabled by default), `adapters` (`attachments`, `history`), and `onResponse` / `onFinish` / `onError` / `onCancel` callbacks. The `converter` also receives `AssistantTransportConnectionMetadata` (`pendingCommands`, `isSending`, `toolStatuses`) describing in-flight work.
+| Question | Read |
+| --- | --- |
+| Is this tab streaming a reply? | `s.thread.isRunning` |
+| Where does the latest reply stand, including runs elsewhere? | `s.thread.runState`: `"in-progress"`, `"interrupted"` or `undefined` |
+| Is there something the stop button can stop? | `s.composer.canCancel` |
+| How did one reply end? | `s.message.status` |
 
-Build the message side of the converter with `unstable_createMessageConverter`, which maps your own message shape to thread messages and back:
+`canCancel` on the thread composer is true while a cancellable reply runs, and also while a sent message is still uploading its attachments, before `isRunning` turns true. Drive a stop button from `canCancel` and call `aui.composer.cancel()`, or use `ComposerPrimitive.Cancel`, which does both. Cancelling during the upload puts the text and files back into the composer.
 
-```ts
-import { unstable_createMessageConverter as createMessageConverter } from "@assistant-ui/react";
+What cancelling a running reply leaves behind:
 
-const messageConverter = createMessageConverter((message: YourMessage) => ({
-  role: message.role,
-  content: [{ type: "text", text: message.content }],
-}));
+- On `LocalRuntime` and the AI SDK runtime, text already received stays, with `status` `{ type: "incomplete", reason: "cancelled" }`. An external store records this itself.
+- On an external store with `setMessages`, a plain text question that got no answer yet moves back into the composer and leaves the thread, provided the composer is empty.
+- A reply paused on a tool (`requires-action`) is not running, so `isRunning` and `canCancel` are both false and there is nothing to stop. On `LocalRuntime`, sending another message ends the pause and marks its open approvals as cancelled.
 
-const converter = (state: MyState) => ({
-  messages: messageConverter.toThreadMessages(state.messages),
-  isRunning: false,
-});
-```
+## Interrupted and resumable runs
 
-`unstable_createMessageConverter` is explicitly unstable, and the wire format is documented as subject to change. Speech, dictation, feedback, and suggestions are not supported by this runtime; drop down to `ExternalStoreRuntime` if you need them. The full protocol (encoders, event shapes, resumable sessions) is documented in the [streaming](../../streaming/SKILL.md) skill.
+Two features share the word resume. They cover different failures.
 
-## Reading agent state and sending commands
+**A run that died before it stored a reply.** With Assistant Cloud, the tab that runs a reply holds a lease on the thread and renews it while it works. Other tabs and later visits read that lease:
 
-Inside components under the provider, read agent state with `useAssistantTransportState` (accepts an optional selector) and issue custom commands with `useAssistantTransportSendCommand`.
+- `runState` `"in-progress"` with `isRunning` false means another tab or session is writing the reply. This tab cannot stop it. The thread updates itself when the reply is stored; `ActionBarPrimitive.RefreshRun` reads it now.
+- `runState` `"interrupted"` means the run stopped renewing its lease, because its tab closed or lost its connection, before any content was stored. `ThreadPrimitive.Resume` calls the model again from the user's message, so the answer is its first reply and adds no branch.
+- A reply that stored some content before it broke off is an ordinary error, and Regenerate answers it on a new branch.
 
-```tsx
-import { useAssistantTransportState, useAssistantTransportSendCommand } from "@assistant-ui/react";
+```tsx title="components/reply-status.tsx"
+import { ThreadPrimitive, useAuiState } from "@assistant-ui/react";
 
-function CustomField() {
-  const value = useAssistantTransportState((s) => s.customField);
-  const sendCommand = useAssistantTransportSendCommand();
-  return <button onClick={() => sendCommand({ type: "set-field", value: "x" })}>{value}</button>;
-}
-```
-
-To resume a run, use `resumeRun` via the general runtime accessor `useAui`.
-
-## Typing agent state
-
-Augment the `Assistant.ExternalState` interface so `useAssistantTransportState` and the converter are typed against your state shape:
-
-```ts
-declare module "@assistant-ui/react" {
-  namespace Assistant {
-    interface ExternalState {
-      myState: { messages: Message[]; customField: string };
-    }
-  }
-}
-```
-
-## Refetching the open thread
-
-`reload()` on the thread list only re-runs `list()`, refreshing thread metadata; it never touches the messages of the thread the user is looking at. When the open thread's server state changes out of band, such as a human-in-the-loop interrupt raised elsewhere, a stalled stream, or a status change picked up by polling, call `aui.threads.reloadMainThread()`:
-
-```tsx
-function RefetchOnInterrupt({ status }: { status: string }) {
-  const aui = useAui();
-  useEffect(() => {
-    if (status !== "interrupted") return;
-    aui.threads.reloadMainThread().catch(reportError);
-  }, [status]);
+export function ReplyStatus() {
+  const state = useAuiState((s) =>
+    s.thread.messages.at(-1)?.role === "user" && !s.thread.isRunning
+      ? s.thread.runState
+      : undefined,
+  );
+  if (state === "in-progress")
+    return <p role="status">Generating in another tab</p>;
+  if (state === "interrupted")
+    return (
+      <div role="alert">
+        This reply was interrupted.
+        <ThreadPrimitive.Resume>Resume</ThreadPrimitive.Resume>
+      </div>
+    );
   return null;
 }
 ```
 
-How the refetch happens depends on the runtime, in one of two ways. When it declares the `refetchThread` capability, the same thread runtime is reused: composer drafts survive, existing messages stay rendered while the fresh state loads, and the returned promise settles with the refetch itself, rejecting if it fails. Without the capability, a remote thread list remounts the runtime hook instead, re-running `load()` at the cost of discarding unsent composer input, and resolves once the new runtime attaches; the single and in-memory thread lists take the in-place path only when given `onRefetchThread` (see [external-store.md](./external-store.md)), and otherwise resolve without doing anything.
+Render it after the messages; the installed `Thread` already does. Without a runtime that tracks runs elsewhere, `runState` is only ever `"in-progress"` during a local run.
 
-`useAuiState((s) => s.thread.capabilities.refetchThread)` reports which of those you would get. It is not a signal for whether to offer a refresh control at all: it reads `false` on the remount path even though the call still does the work, and `false` again where the call does nothing. Because what happens to an in-flight run also depends on the path (the remount path drops the runtime rendering the run; the in-place path leaves it to the runtime that declared the capability), drive a refetch from a state change such as the example above, never a short timer, and skip the call while `useAuiState((s) => s.thread.isRunning)` is true. A thread that has not been sent yet is left alone; it holds no remote state to refetch.
+**A stream the server still holds.** If the backend keeps generating after the client disconnects, the client can reconnect to the same stream. `s.thread.canResume` reports it and `ComposerPrimitive.Resume` triggers it. It takes a server that can replay the run, plus `canResume` and `onResume` on an external store, or a resumable transport with the AI SDK. See [external-store](./external-store.md#resuming-a-run-the-server-still-has) and [resumable streams](../../streaming/references/resumable.md).
 
-## MessageNotSentError
+`LocalRuntime` has no `canResume`. Call `aui.thread.resumeRun({ parentId, stream })` with a generator that reads the running job, or let the history adapter do it, see [adapters](./adapters.md#history).
 
-`MessageNotSentError` (from `@assistant-ui/react`) is the rejection reason for a send that never reached the backend, so nothing ran and nothing is recoverable from the thread. A runtime adapter throws it from `onNew` to hand the message back to the thread composer, which restores the draft it cleared at dispatch time, as long as nothing else has claimed the composer since. An edit composer closes at dispatch, so a rejected edit is not restored the same way.
+## Holding on to one thread
 
-```ts
-import { MessageNotSentError, isMessageNotSentError } from "@assistant-ui/react";
+After the user switches threads, `aui.thread` points at the newly selected one, even in a callback created earlier. Async work that must end in the conversation where it began needs a handle taken at the start.
 
-const onNew = async (message: AppendMessage) => {
-  if (!(await canSend())) {
-    throw new MessageNotSentError("Sending is not available right now.");
-  }
-  // ...
-};
-```
+```tsx title="lib/import-report.ts"
+import type { AssistantRuntime } from "@assistant-ui/react";
 
-`isMessageNotSentError(error)` narrows an unknown caught error in a catch block or `onError` handler.
-
-## Message timing (experimental)
-
-`useMessageTiming` (from `@assistant-ui/react`) returns streaming performance stats for the current message. Call it inside a `MessagePrimitive.Root` context; it returns `MessageTiming | undefined`, undefined for non-assistant messages or when no timing data exists. Both the API and its tracked fields may change.
-
-```tsx
-import { useMessageTiming } from "@assistant-ui/react";
-
-function TimingStats() {
-  const timing = useMessageTiming();
-  if (!timing?.totalStreamTime) return null;
-  return <span>{timing.tokensPerSecond?.toFixed(1)} tok/s ({timing.totalStreamTime}ms)</span>;
+export async function importReport(
+  runtime: AssistantRuntime,
+  loadReport: () => Promise<string>,
+) {
+  const threadId = runtime.threads.mainItem.getState().id;
+  const thread = runtime.threads.getById(threadId);
+  const report = await loadReport();
+  thread.append({ role: "user", content: [{ type: "text", text: report }] });
 }
 ```
 
-```ts
-interface MessageTiming {
-  streamStartTime: number;   // Unix timestamp when the stream started
-  firstTokenTime?: number;   // time to first text token, in ms
-  totalStreamTime?: number;  // total stream duration, in ms
-  tokenCount?: number;       // output token count from message metadata usage
-  tokensPerSecond?: number;  // throughput, requires token usage
-  totalChunks: number;       // total stream chunks received
-  toolCallCount: number;     // number of tool calls
-}
-```
+A list item handle works the same way: `aui.threads.item({ id })` keeps pointing at that thread.
 
-Timing is tracked automatically for the Data Stream runtime, `useChatRuntime` (AI SDK), and the LangGraph, AG-UI, and OpenCode runtimes. For `useLocalRuntime` and `useExternalStoreRuntime`, supply it manually.
+## Refreshing the open thread
 
-## Supplying timing manually
+`aui.threads.reloadMainThread()` reads the open thread again after its server state changed without a stream, for example when another process raised an approval. `aui.threads.reload()` only refreshes the list. [Thread list management](../../thread-list/references/management.md) covers both.
 
-Both manual runtimes read the same fields from `metadata.timing`. For `LocalRuntime`, attach it to the final `ChatModelRunResult`:
+## unstable_ names
 
-```tsx
-async run({ messages }) {
-  const startTime = Date.now();
-  const result = await callModel(messages);
-  return {
-    content: [{ type: "text", text: result.text }],
-    metadata: {
-      timing: {
-        streamStartTime: startTime,
-        totalStreamTime: Date.now() - startTime,
-        tokenCount: result.usage?.completionTokens,
-        totalChunks: 1,
-        toolCallCount: 0,
-      },
-    },
-  };
-}
-```
-
-For `ExternalStoreRuntime`, put it on the `ThreadMessageLike.metadata.timing` when you construct the message.
-
-## Related
-
-- [local-runtime.md](./local-runtime.md) / [external-store.md](./external-store.md) -- the two core runtimes this page sits above
-- [../../streaming/SKILL.md](../../streaming/SKILL.md) -- the DataStream and AssistantTransport wire protocols in depth
-- [../../thread-list/SKILL.md](../../thread-list/SKILL.md) -- `reload()` on the thread list and the `RemoteThreadListAdapter` contract
+An API with the `unstable_` prefix is public and supported, but its shape may change in any release, including a patch. Keep such calls in one module so a change touches one file.
