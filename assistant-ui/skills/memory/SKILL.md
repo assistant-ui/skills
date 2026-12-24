@@ -53,6 +53,7 @@ Namespaces allow letters, digits, `_`, `:` and `-`, up to 100 characters. Build 
 
 - The conversation is saved after the reply finishes streaming, and memories form in the background, usually within about a minute. Test with a pause between the two threads.
 - Check that both requests resolve to the same namespace.
+- On a serverless host the last save can be cut off: as of `@supermemory/tools` 3.3.2 the response doesn't wait for it. The next message in that thread saves the whole conversation again.
 
 **Memories leak between users**
 
