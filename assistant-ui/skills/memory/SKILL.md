@@ -41,11 +41,11 @@ Derive the namespace from your auth session, never from the request body. A name
 
 ## Choose the namespace
 
-- One per user, `user_${userId}`, is the default: every thread the user opens shares one memory.
-- One per user and assistant, `user_${userId}:support`, when assistants in one app must not share what they learn.
-- One per organization member, `org_${orgId}:user_${userId}`, for multi-tenant apps.
+- One per user, `user_${hash}` with a hash of the user id, is the default: every thread the user opens shares one memory.
+- One per user and assistant, `user_${hash}:support`, when assistants in one app must not share what they learn.
+- One per organization member, `org_${orgId}:user_${hash}`, for multi-tenant apps.
 
-Namespaces allow letters, digits, `_`, `:` and `-`, up to 100 characters. Build them from stable ids, not emails, and encode ids that contain anything else, such as Auth0's `auth0|123`.
+Namespaces allow letters, digits, `_`, `:` and `-`, up to 100 characters. Build them from stable ids, not emails, and hash ids that may contain anything else, such as Auth0's `auth0|123`.
 
 ## Common Gotchas
 
@@ -58,7 +58,7 @@ Namespaces allow letters, digits, `_`, `:` and `-`, up to 100 characters. Build 
 **Memories leak between users**
 
 - The namespace comes from the request body or a module-level constant. Resolve it from the session inside the handler.
-- The memory panel keeps the previous user's chips after an account switch. Render it with `key={userId}` so it remounts, and add the organization id if the namespace has one.
+- The memory panel keeps the previous user's chips after an account switch. Put `key={userId}` on the component that fetches the memories and holds the chips, not on `MemoryChips`, so it remounts, and add the organization id if the namespace has one.
 - The open chat stays after an account switch without a page load, and the next message saves it into the new user's memory. Key the component that calls `useChatRuntime` the same way.
 
 **Every request returns 401 with Auth.js**

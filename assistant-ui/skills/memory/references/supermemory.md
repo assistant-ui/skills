@@ -20,7 +20,23 @@ npm install @supermemory/tools supermemory
 
 ## Wrap the model in the chat route
 
-`AssistantChatTransport` sends `id` (the thread id), `messages` and `system` in the body. Resolve the namespace from the session. In an existing route only the model changes; keep its tools and other options.
+`AssistantChatTransport` sends `id` (the thread id), `messages` and `system` in the body. Resolve the namespace from the session in a helper that the chat route and the memory routes share:
+
+```ts title="lib/user-namespace.ts"
+import { createHash } from "node:crypto";
+import { auth } from "@/auth";
+
+// Take the user from the session, never from the request body.
+export async function userNamespace() {
+  const session = await auth();
+  if (!session?.user?.id) return undefined;
+  // Hashed, so an id of any length or alphabet is a valid namespace.
+  const hash = createHash("sha256").update(session.user.id).digest("base64url");
+  return `user_${hash}`;
+}
+```
+
+In an existing route only the model changes; keep its tools and other options.
 
 ```ts
 import { openai } from "@ai-sdk/openai";
@@ -32,11 +48,11 @@ import {
 } from "ai";
 import type { UIMessage } from "ai";
 import { withSupermemory } from "@supermemory/tools/ai-sdk";
-import { auth } from "@/auth";
+import { userNamespace } from "@/lib/user-namespace";
 
 export async function POST(req: Request) {
-  const session = await auth();
-  if (!session?.user?.id) return new Response("Unauthorized", { status: 401 });
+  const namespace = await userNamespace();
+  if (!namespace) return new Response("Unauthorized", { status: 401 });
 
   const {
     id,
@@ -45,7 +61,7 @@ export async function POST(req: Request) {
   }: { id: string; messages: UIMessage[]; system?: string } = await req.json();
 
   const model = withSupermemory(openai("gpt-5.6-luna"), {
-    namespace: `user_${session.user.id}`,
+    namespace,
     id,
     mode: "full",
   });
@@ -76,14 +92,9 @@ Back the Memory element (memory chips, standalone mode) with the user's profile.
 
 ```ts
 import { Supermemory } from "supermemory";
-import { auth } from "@/auth";
+import { userNamespace } from "@/lib/user-namespace";
 
 const client = new Supermemory();
-
-async function userNamespace() {
-  const session = await auth();
-  return session?.user?.id ? `user_${session.user.id}` : undefined;
-}
 
 export async function GET() {
   const namespace = await userNamespace();
@@ -109,7 +120,7 @@ export async function DELETE(req: Request) {
 }
 ```
 
-Map each `{ id, memory }` item to a chip `{ id, text: memory, change: "existing" }` and call the `DELETE` route from `onForget`, putting the chip back if the route fails. Render the list with `key={userId}` from the client session, so an account switch remounts it and the previous user's chips, or a late response for them, never show. `profile.static` holds durable facts and `profile.dynamic` recent context.
+Map each `{ id, memory }` item to a chip `{ id, text: memory, change: "existing" }` and call the `DELETE` route from `onForget`, putting the chip back if the route fails. Show an error when loading fails, not an empty list. Put `key={userId}`, from the client session, on the component that fetches the memories and holds the chips, not on `MemoryChips` itself, so an account switch remounts it and the previous user's chips, or a late response for them, never show. `profile.static` holds durable facts and `profile.dynamic` recent context.
 
 The saved conversation's document id is the thread id, so when a thread is deleted, delete its document as well. Like `forget`, it can succeed with ids in `errors`: a document that is still processing can't be deleted yet, so retry it once it's done.
 
