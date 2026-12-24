@@ -44,7 +44,7 @@ export async function POST(req: Request) {
     system,
   }: { id: string; messages: UIMessage[]; system?: string } = await req.json();
 
-  const model = withSupermemory(openai("gpt-6-luna"), {
+  const model = withSupermemory(openai("gpt-5.6-luna"), {
     namespace: `user_${session.user.id}`,
     id,
     mode: "full",

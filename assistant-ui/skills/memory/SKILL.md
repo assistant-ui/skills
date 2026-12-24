@@ -1,12 +1,14 @@
 ---
 name: memory
-description: "Adds long-term user memory to assistant-ui chats with supermemory, the official memory integration: the user's profile and relevant memories injected in the AI SDK route through withSupermemory, each thread saved as one document, and a Memory element panel that lists and forgets what the assistant remembers. Use when an app should remember users across threads or sessions, personalize answers from earlier conversations, show or delete stored memories, or scope memory per user, assistant, or organization. For thread and message persistence use cloud or thread-list, for the Memory element itself use elements, and for initial route wiring use setup."
+description: "Adds long-term user memory to assistant-ui chats with supermemory: the user's profile and relevant memories injected in the AI SDK route through withSupermemory, each thread saved as one document, and a Memory element panel that lists and forgets what the assistant remembers. Use when an app should remember users across threads or sessions, personalize answers from earlier conversations, show or delete stored memories, or scope memory per user, assistant, or organization. For thread and message persistence use cloud or thread-list, for the Memory element itself use elements, and for initial route wiring use setup."
 license: MIT
 ---
 
 # assistant-ui Memory
 
 **Always consult [assistant-ui.com/llms.txt](https://www.assistant-ui.com/llms.txt) for the latest API.**
+
+The docs guide for this skill is [assistant-ui.com/docs/integrations/memory/supermemory](https://www.assistant-ui.com/docs/integrations/memory/supermemory).
 
 For supermemory itself, consult [supermemory.ai/docs/llms.txt](https://supermemory.ai/docs/llms.txt). The pages this skill relies on:
 
@@ -17,7 +19,7 @@ For supermemory itself, consult [supermemory.ai/docs/llms.txt](https://supermemo
 - [Memory operations](https://supermemory.ai/docs/recall/memory-operations.md): forgetting memories.
 - [Document operations](https://supermemory.ai/docs/ingestion/document-operations.md): deleting a thread's document.
 
-assistant-ui has no built-in memory: thread persistence stores messages, but nothing carries what the assistant learned about a user into the next thread. supermemory is the official memory integration. It extracts facts from conversations, keeps a profile per user, and serves the relevant parts back on the next turn.
+assistant-ui has no built-in memory: thread persistence stores messages, but nothing carries what the assistant learned about a user into the next thread. supermemory extracts facts from conversations, keeps a profile per user, and serves the relevant parts back on the next turn.
 
 ## References
 
@@ -71,7 +73,7 @@ Namespaces allow letters, digits, `_`, `:` and `-`, up to 100 characters. Build 
 
 **The wrapped model is created once at module scope**
 
-- Create it per request, since it needs that request's namespace and thread id.
+- Create it inside the handler, from that request's namespace and thread id.
 
 **`setBuckets` returns 404**
 
