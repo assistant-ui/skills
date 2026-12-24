@@ -1,228 +1,199 @@
 ---
 name: react-native
-description: "Build assistant-ui chat experiences for Expo and bare React Native with `@assistant-ui/react-native` and `@assistant-ui/ai-sdk`. Use when setting up an absolute mobile chat endpoint, `AssistantRuntimeProvider`, `useChatRuntime`, `AssistantChatTransport`, native `ThreadPrimitive`, `ComposerPrimitive`, `MessagePrimitive`, thread lists, attachments, React Native styles, `Metro` `withAui` for a `\"use generative\"` toolkit, local or remote thread adapters, or migrating a web chat surface to iOS and Android. Route here when a relative API URL fails on device, a native primitive lacks runtime state, `Metro` does not compile a toolkit, or web Elements are being used in a native app. Route web setup and DOM primitive work to `../setup/SKILL.md` and `../primitives/SKILL.md`."
+description: "Builds assistant-ui chat for iOS and Android with `@assistant-ui/react-native`: the Expo scaffold, the Uniwind-styled element kit, native primitives such as `ThreadPrimitive.MessagesFlatList`, `@assistant-ui/metro` toolkits, attachments and thread lists. Use for any Expo or bare React Native chat screen, when a chat request fails on a device (404 on `/api/chat`, localhost, \"The response body is empty\"), or when porting a web chat to native. For browser apps use `setup` and `elements`; for terminals use `ink`."
 license: MIT
 ---
 
-# assistant-ui React Native
+# React Native
 
-**Always consult [assistant-ui.com/llms.txt](https://www.assistant-ui.com/llms.txt) for the latest API.**
+`@assistant-ui/react-native` runs the same runtime as the web package and renders it with native primitives. A styled element kit (`Thread`, `ThreadList`, approval card and more) installs as source files, and `@assistant-ui/ai-sdk` connects the app to an AI SDK route.
 
-`@assistant-ui/react-native` supplies runtime-connected, unstyled React Native primitives. Use them with `View`, `Text`, `Pressable`, `TextInput`, `FlatList`, and native styles to build the chat surface. `@assistant-ui/ai-sdk` supplies the AI SDK v7 runtime and transport. The model route runs in a separate backend project, never inside the Expo bundle.
+Written for the 0.16 release line. If the project has other versions installed, trust the types in its node_modules, then the docs: add .mdx to any docs URL for Markdown, or start at [llms.txt](https://www.assistant-ui.com/llms.txt).
 
-## Contents
+## Pick a starting point
 
-- [References](#references) | [Quick start](#quick-start) | [Manual setup](#manual-setup) | [Native chat composition](#native-chat-composition) | [Generative toolkits](#generative-toolkits) | [Common Gotchas](#common-gotchas) | [Related Skills](#related-skills)
+| Situation | Path |
+| --- | --- |
+| New app | The scaffold below |
+| Existing Expo or bare app | [existing-app](./references/existing-app.md), then the endpoint section below |
+| Your own visual design, or no Tailwind | [primitives](./references/primitives.md) with `StyleSheet` |
+| A web assistant-ui app that needs a native client | [migration](./references/migration.md) |
 
-## References
+Install `@assistant-ui/react-native` only, never next to `@assistant-ui/react` in one app. The web package brings DOM code into the bundle, and a second copy of the shared core breaks `useAui`. Runtime hooks, tools, model context and external store APIs all come from the native package.
 
-- [./references/primitives.md](./references/primitives.md) -- native primitive namespaces and their parts
-- [./references/hooks.md](./references/hooks.md) -- state, runtime, tool, and scoped-provider hooks
-- [./references/adapters.md](./references/adapters.md) -- local persistence, attachments, and remote thread lists
-- [./references/custom-backend.md](./references/custom-backend.md) -- a streaming model adapter and a backend-owned thread list
-- [./references/migration.md](./references/migration.md) -- moving a web runtime to a native UI layer
+## New app
 
-## Quick start
-
-Start from the maintained Expo example:
-
-```sh
-npx assistant-ui@latest create --example with-expo my-app
-cd my-app
+```bash
+npx assistant-ui@latest create my-chat-app --native --force
+cd my-chat-app
 ```
 
-Set an endpoint that the app can reach. It must be an absolute URL. A physical device cannot resolve its own localhost to your development server.
+Without `--force`, `create` stops with exit code 2 when a coding agent runs it; [setup](../setup/SKILL.md) explains when to pass it.
 
-```dotenv
-EXPO_PUBLIC_CHAT_ENDPOINT_URL="https://api.example.com/api/chat"
-```
+The result is an Expo Router app with the kit installed, a drawer with the thread list, a sample toolkit, and a chat route at `app/api/chat+api.ts`. Decide where the model route runs before the first start:
 
-Start Expo:
+- **In the app project.** Set `OPENAI_API_KEY` in `.env`. The route answers during development, on devices too; a release build needs it deployed somewhere.
+- **On a separate server.** Set `EXPO_PUBLIC_CHAT_ENDPOINT_URL` in `.env` to the full URL of the route.
 
-```sh
-npx expo start
-```
+Then run `npx expo start`.
 
-## Manual setup
+## The chat endpoint
 
-Install the native runtime and its AI SDK v7 peer packages in an existing Expo app:
+A native app has no page origin, so what the request resolves against depends on where the route lives.
 
-```sh
-npx expo install @assistant-ui/react-native @assistant-ui/ai-sdk ai@^7 @ai-sdk/react@^4
-```
+| Route | `api` value | Reachable from |
+| --- | --- | --- |
+| Expo API route in the same project | `/api/chat` | In development Expo resolves a leading slash against the dev server that served the bundle, also on a physical device. A release build uses the `origin` option of the `expo-router` plugin, so set it to the deployed server. |
+| Separate server, iOS simulator | `http://localhost:3000/api/chat` | The simulator shares the computer's network. |
+| Separate server, Android emulator | `http://10.0.2.2:3000/api/chat` | `localhost` is the emulator itself. |
+| Separate server, physical device | `http://192.168.1.20:3000/api/chat` (the computer's LAN address) | The server has to listen on that interface, for example `0.0.0.0`. |
+| Production | `https://...` | iOS and Android block plain HTTP by default in release builds. |
 
-Host the model route separately. The native app posts UI messages to that route through `AssistantChatTransport`; the route converts them asynchronously for AI SDK v7 and returns a UI message stream.
+`EXPO_PUBLIC_*` variables are compiled into the bundle: restart Expo after changing one, and never put a key in one.
 
-```ts
+## Wire it by hand
+
+The route is the same handler a web app uses: `app/api/chat+api.ts` as an Expo API route, or `app/api/chat/route.ts` in a Next.js backend. Add authentication before you ship, because anyone can call it.
+
+```ts title="app/api/chat+api.ts"
 import { openai } from "@ai-sdk/openai";
-import { convertToModelMessages, streamText } from "ai";
+import { frontendTools } from "@assistant-ui/ai-sdk";
+import {
+  convertToModelMessages,
+  createUIMessageStreamResponse,
+  isStepCount,
+  streamText,
+  toUIMessageStream,
+} from "ai";
 
-export async function POST(request: Request) {
-  const { messages } = await request.json();
+export async function POST(req: Request) {
+  const { messages, system, tools } = await req.json();
+  const aiSDKTools = frontendTools(tools ?? {});
+
   const result = streamText({
-    model: openai("gpt-5.6-luna"),
-    messages: await convertToModelMessages(messages),
+    model: openai("gpt-6-luna"),
+    instructions: system,
+    messages: await convertToModelMessages(messages, { tools: aiSDKTools }),
+    tools: aiSDKTools,
+    stopWhen: isStepCount(10),
+    abortSignal: req.signal,
   });
 
-  return result.toUIMessageStreamResponse();
+  return createUIMessageStreamResponse({
+    stream: toUIMessageStream({ stream: result.stream }),
+  });
 }
 ```
 
-Create the runtime in a hook. Keep the endpoint in the public Expo environment so the compiled app can reach it.
+```tsx title="hooks/use-app-runtime.ts"
+import { AssistantChatTransport, useChatRuntime } from "@assistant-ui/ai-sdk";
+import { lastAssistantMessageIsCompleteWithToolCalls } from "ai";
 
-```tsx
-import {
-  AssistantChatTransport,
-  useChatRuntime,
-} from "@assistant-ui/ai-sdk";
-
-const chatEndpoint = process.env.EXPO_PUBLIC_CHAT_ENDPOINT_URL;
+const CHAT_API = process.env.EXPO_PUBLIC_CHAT_ENDPOINT_URL || "/api/chat";
 
 export function useAppRuntime() {
-  if (!chatEndpoint) {
-    throw new Error("EXPO_PUBLIC_CHAT_ENDPOINT_URL is required");
-  }
-
   return useChatRuntime({
-    transport: new AssistantChatTransport({ api: chatEndpoint }),
+    transport: new AssistantChatTransport({ api: CHAT_API }),
+    sendAutomaticallyWhen: lastAssistantMessageIsCompleteWithToolCalls,
   });
 }
 ```
 
-`AssistantChatTransport` forwards frontend tool schemas and system messages. When the backend enables frontend tools, consume the request tools with `frontendTools` from `@assistant-ui/ai-sdk`; see [tools](../tools/SKILL.md) for the shared backend contract.
+Mount the provider once, above the navigator, so the thread list and the thread share one selection:
 
-## Native chat composition
+```tsx title="app/_layout.tsx"
+import "../global.css";
+import { AssistantRuntimeProvider } from "@assistant-ui/react-native";
+import { Stack } from "expo-router";
+import { useAppRuntime } from "@/hooks/use-app-runtime";
 
-Put the runtime under the native `AssistantRuntimeProvider`, then compose the thread and composer from primitives. `ThreadPrimitive.MessagesFlatList` is the current list primitive and scopes each row to the corresponding message.
-
-```tsx
-import {
-  AssistantRuntimeProvider,
-  AuiIf,
-  ComposerPrimitive,
-  MessagePrimitive,
-  ThreadPrimitive,
-  useAuiState,
-} from "@assistant-ui/react-native";
-import { Text, View } from "react-native";
-import { useAppRuntime } from "./use-app-runtime";
-
-function MessageRow() {
-  const role = useAuiState((s) => s.message.role);
-
-  return (
-    <View
-      style={{
-        alignSelf: role === "user" ? "flex-end" : "flex-start",
-        backgroundColor: role === "user" ? "#007aff" : "#f0f0f0",
-        borderRadius: 16,
-        margin: 8,
-        padding: 12,
-      }}
-    >
-      <MessagePrimitive.Content />
-    </View>
-  );
-}
-
-function Composer() {
-  return (
-    <ComposerPrimitive.Root style={{ flexDirection: "row", gap: 8, padding: 12 }}>
-      <ComposerPrimitive.Input
-        multiline
-        placeholder="Message..."
-        style={{ borderWidth: 1, borderRadius: 20, flex: 1, padding: 10 }}
-      />
-      <ComposerPrimitive.Send>
-        <Text>Send</Text>
-      </ComposerPrimitive.Send>
-    </ComposerPrimitive.Root>
-  );
-}
-
-function ChatScreen() {
-  return (
-    <ThreadPrimitive.Root style={{ flex: 1 }}>
-      <AuiIf condition={(s) => s.thread.isEmpty}>
-        <Text style={{ padding: 16 }}>Send a message to begin.</Text>
-      </AuiIf>
-      <ThreadPrimitive.MessagesFlatList autoScroll>
-        {() => <MessageRow />}
-      </ThreadPrimitive.MessagesFlatList>
-      <Composer />
-    </ThreadPrimitive.Root>
-  );
-}
-
-export default function App() {
+export default function RootLayout() {
   const runtime = useAppRuntime();
-
   return (
     <AssistantRuntimeProvider runtime={runtime}>
-      <ChatScreen />
+      <Stack />
     </AssistantRuntimeProvider>
   );
 }
 ```
 
-`MessagePrimitive.Content` defaults text parts to native `Text`, not Markdown. Pass `renderText` or use `MessagePrimitive.Parts` with a React Native Markdown renderer when the model returns Markdown. For native keyboard handling, place the thread in a `KeyboardAvoidingView` and tune it for the platform.
+```tsx title="app/index.tsx"
+import { Thread } from "@/components/assistant-ui/elements/thread.aui";
 
-Use `useAuiState` inside primitive scopes for reactive values. Use `useAui()` with no arguments for imperative actions such as `aui.composer.send()` and `aui.thread.cancelRun()`. Keep selectors to primitives or stable references instead of constructing an object or array in the selector.
-
-## Generative toolkits
-
-`Metro` must compile files that start with `"use generative"`. Install `@assistant-ui/metro` and wrap the default config. Expo gets `getDefaultConfig` from `expo/metro-config`; a bare React Native app gets it from `@react-native/metro-config`.
-
-```js
-const { getDefaultConfig } = require("expo/metro-config");
-const { withAui } = require("@assistant-ui/metro");
-
-module.exports = withAui(getDefaultConfig(__dirname));
+export default function ChatScreen() {
+  return <Thread />;
+}
 ```
 
-For a backendless toolkit, pass the `aui` option through the wrapper so frontend and human tool schemas remain uploadable:
+`Thread` comes from the native registry (`npx shadcn@latest add https://r.assistant-ui.com/native/thread.json`), which needs Uniwind and a `components.json`: [existing-app](./references/existing-app.md) has both files.
 
-```js
-module.exports = withAui({
-  ...getDefaultConfig(__dirname),
-  aui: { backendless: true },
+## Tools
+
+A toolkit is written as on the web, with native components in `render`. Metro compiles the `"use generative"` directive through `@assistant-ui/metro`; `withUniwindConfig` stays outermost.
+
+```js title="metro.config.js"
+const { getDefaultConfig } = require("expo/metro-config");
+const { withAui } = require("@assistant-ui/metro");
+const { withUniwindConfig } = require("uniwind/metro");
+
+module.exports = withUniwindConfig(
+  withAui({ ...getDefaultConfig(__dirname), aui: { backendless: true } }),
+  { cssEntryFile: "./global.css", dtsFile: "./uniwind-types.d.ts" },
+);
+```
+
+```tsx title="components/tools.tsx"
+"use generative";
+
+import { defineToolkit } from "@assistant-ui/react-native";
+import { Text } from "react-native";
+import { z } from "zod";
+
+export default defineToolkit({
+  get_time_zone: {
+    description: "Get the user's time zone",
+    parameters: z.object({}),
+    execute: async () => {
+      "use client";
+      return { timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone };
+    },
+    render: ({ result }) => <Text>{result?.timeZone ?? "Checking"}</Text>,
+  },
 });
 ```
 
-Write the toolkit against `@assistant-ui/react-native`, including native `View` and `Text` renderers. The `"use generative"` directive makes the compiler infer tool kind from `execute`. The [tools](../tools/SKILL.md) skill covers backend, frontend, human, provider, external, and stub tool semantics.
+Pass it to the provider as `config={AuiConfig({ tools: Tools({ toolkit }) })}`, both from `@assistant-ui/react-native`.
 
-## Common Gotchas
+`backendless: true` makes the app upload the tool schemas with each request, which is what `frontendTools(tools)` in the route reads. Leave it out only when a server build imports the same toolkit file. The native build of `@assistant-ui/ai-sdk` does not export `AISDKToolkit` or `generativeTools`, so an Expo API route uses `frontendTools`. [Tools](../tools/SKILL.md) covers tool kinds and approvals; [elements](./references/elements.md) covers the tool UI and approval slots of the native thread.
 
-**The mobile app posts to /api/chat and never reaches the server**
+## Generative UI
 
-- Native apps have no browser origin for relative requests. Set `EXPO_PUBLIC_CHAT_ENDPOINT_URL` to the complete route URL.
-- Use a host reachable from the simulator or physical device. Device localhost is the device itself.
+Native supports spec mode only: the model calls `render_spec` and native components draw the result. `createWidgetToolkit` and frame mode need a browser. The setup is in [elements](./references/elements.md#generative-ui).
 
-**The provider is mounted but primitives throw or show no state**
+## Gotchas
 
-- Create the runtime with `useChatRuntime` or another supported runtime hook, then pass it as `runtime={runtime}` to `AssistantRuntimeProvider`.
-- Render primitives below that provider. Message, part, attachment, queue, suggestion, and thread-list-item primitives also need their corresponding parent render scope.
+- **`The response body is empty` after sending.** React Native's own `fetch` has no streaming body. Expo SDK 56 and later replaces it with a streaming one; on an older SDK pass `fetch` from `expo/fetch` to the transport, with an absolute URL. See [custom-backend](./references/custom-backend.md).
+- **The chat stops after a tool ran on the device.** The result goes back only when `sendAutomaticallyWhen` returns true, and its default is never.
+- **Instructions have no effect.** `useAssistantInstructions` arrives in the `system` field of the request. The route in the scaffold does not read it; the route above does.
+- **The model never calls a device tool.** The app was compiled without `aui: { backendless: true }`, or the route ignores the uploaded `tools`.
+- **`className` does nothing.** Metro is not going through `withUniwindConfig`, or the file is outside the folder Tailwind scans.
+- **The copy button stays disabled.** `ActionBarPrimitive.Copy` has no clipboard on native until you pass `copyToClipboard`.
+- **Markdown shows as asterisks.** `MessagePrimitive.Content` and `Parts` render text with a plain `Text`. Use the kit's `MarkdownText` or a native Markdown renderer.
 
-**A web Thread or an Elements import does not render in the Expo app**
+## References
 
-- The shadcn Elements catalog is DOM and Tailwind based. Build the native UI with `@assistant-ui/react-native` primitives and React Native styles.
+- [elements](./references/elements.md): what the kit ships, item names, `Thread` slots, tool UI and approvals, tasks, generative UI.
+- [primitives](./references/primitives.md): build your own thread, composer, message and thread list; what has no native counterpart.
+- [hooks](./references/hooks.md): read state, call actions, listen to events, and the runtime and model context hooks native exports.
+- [adapters](./references/adapters.md): attachments and documents, message history, feedback, speech, Assistant Cloud.
+- [custom-backend](./references/custom-backend.md): your own streaming protocol, server-owned threads, paging long histories.
+- [existing-app](./references/existing-app.md): Uniwind, theme tokens and the kit in an Expo or bare app you already have.
+- [testing](./references/testing.md): Vitest setup and mocks for the copied elements.
+- [migration](./references/migration.md): port a web assistant-ui chat to native.
 
-**The message list does not stay at the bottom**
+## Related skills
 
-- Use `ThreadPrimitive.MessagesFlatList` with `autoScroll` for new screens. `ThreadPrimitive.Messages` is retained for compatibility and defaults its auto-scroll options to false.
-
-**Toolkits compile as ordinary modules or tool schemas never reach the model**
-
-- Add `withAui` to `Metro` before using `"use generative"`.
-- Import the identical generative module in the server build. If there is no server build, set `aui: { backendless: true }`.
-
-**Markdown appears as literal asterisks and fences**
-
-- `MessagePrimitive.Content` uses native `Text` by default. Supply a native Markdown renderer through `renderText`.
-
-## Related Skills
-
-- [setup](../setup/SKILL.md) -- `create`, `initialize`, and configure assistant-ui web projects
-- [primitives](../primitives/SKILL.md) -- DOM primitives for web applications, not React Native UI
-- [runtime](../runtime/SKILL.md) -- runtime behavior and backend transport concepts shared with native
-- [tools](../tools/SKILL.md) -- generative toolkits, their backend route, and custom tool UI
+- [runtime](../runtime/SKILL.md): runtime concepts, which are identical on native.
+- [tools](../tools/SKILL.md): toolkits, human tools, approvals and MCP.
+- [thread-list](../thread-list/SKILL.md): remote thread list adapters in depth.
+- [generative-ui](../generative-ui/SKILL.md): spec vocabulary, actions and custom components.

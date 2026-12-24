@@ -1,140 +1,61 @@
 # makeAssistantVisible
 
-Higher-order component that exposes a component's rendered HTML to the assistant, and optionally lets it click or edit the component.
+`makeAssistantVisible(Component, options)` returns a component whose rendered HTML is part of the system prompt, and that the model can optionally click or edit. It is the quickest way to expose UI you cannot restructure. When you own the state, an interactable or a context string is smaller and more reliable.
 
-## Contents
+```tsx title="components/visible-controls.tsx"
+"use client";
 
-- [makeAssistantVisible](#makeassistantvisible)
-- [Config](#config)
-- [Clickable](#clickable)
-- [Editable](#editable)
-- [Nesting](#nesting)
-- [Combining with instructions](#combining-with-instructions)
-- [Notes](#notes)
-
-## makeAssistantVisible
-
-Wrap a component to make its `outerHTML` available as system context. The assistant can read the live HTML structure of whatever the wrapped component renders.
-
-```tsx
+import type { ComponentProps } from "react";
 import { makeAssistantVisible } from "@assistant-ui/react";
 
-const Button = ({ onClick, children }) => (
-  <button onClick={onClick}>{children}</button>
+export const VisibleButton = makeAssistantVisible(
+  (props: ComponentProps<"button">) => <button type="button" {...props} />,
+  { clickable: true, settleDelayMs: 200 },
 );
 
-const ReadableButton = makeAssistantVisible(Button);
-```
-
-The returned component forwards all props and refs, so it is a drop-in replacement for the original, and it preserves the wrapped component's `displayName`.
-
-## Config
-
-Second argument is an optional config object. Both flags default to `false`.
-
-```tsx
-makeAssistantVisible(Component, {
-  clickable?: boolean, // register a `click` tool for this component
-  editable?: boolean,  // register an `edit` tool for an input/textarea inside it
-});
-```
-
-```tsx
-const ClickableButton = makeAssistantVisible(Button, { clickable: true });
-
-const EditableInput = makeAssistantVisible(Input, { editable: true });
-```
-
-## Clickable
-
-`clickable: true` stamps a unique `data-click-id` on the wrapped component and registers a `click` tool. The tool resolves `[data-click-id='...']` with `querySelector` and calls `.click()` on the element.
-
-```tsx
-const SmartButton = makeAssistantVisible(
-  ({ onClick, children }) => <button onClick={onClick}>{children}</button>,
-  { clickable: true },
+export const VisibleInput = makeAssistantVisible(
+  (props: ComponentProps<"input">) => <input {...props} />,
+  { editable: true, settleDelayMs: 0 },
 );
 
-function TransactionHistory({ transactions }) {
-  return (
-    <div className="transaction-list">
-      {transactions.map((t) => (
-        <div key={t.id} className="transaction-item">
-          <span>${t.amount}</span>
-          <span>{t.merchant}</span>
-          <SmartButton onClick={() => handleRefund(t.id)}>
-            Request Refund
-          </SmartButton>
-        </div>
-      ))}
-    </div>
-  );
-}
-```
-
-The click tool resolves after a short delay following the click, so the assistant can observe on its next read whatever DOM change the click caused.
-
-## Editable
-
-`editable: true` stamps a `data-edit-id` and registers an `edit` tool taking `editId` and `value`. The tool finds an `<input>` or `<textarea>` inside the component, sets `.value`, then dispatches bubbling `input` and `change` events so React state updates.
-
-```tsx
-const Input = ({ label, ...props }) => (
-  <div>
-    <label>{label}</label>
-    <input {...props} />
-  </div>
+export const VisibleOrder = makeAssistantVisible(
+  (props: ComponentProps<"section">) => <section {...props} />,
 );
-
-const EditableInput = makeAssistantVisible(Input, { editable: true });
-
-function Form() {
-  return (
-    <EditableInput label="Email" type="email" placeholder="Enter your email" />
-  );
-}
 ```
 
-If the element under `data-edit-id` is not an `<input>` or `<textarea>`, the tool returns `"Element not found"`.
+**The wrapped component has to spread its props, `ref` included, onto one DOM element.** The wrapper finds the HTML through the ref and marks the element with `data-click-id` or `data-edit-id`. A component that picks out `onClick` and `children` and drops the rest exposes no HTML, and clicks on it return "Element not found". On React 18, wrap the inner component in `forwardRef`.
+
+## Options
+
+| Option | Default | Effect |
+| --- | --- | --- |
+| `clickable` | `false` | Adds a `click` tool that calls `.click()` on the element |
+| `editable` | `false` | Adds an `edit` tool that sets the value and fires `input` and `change`. The marked element must itself be an `<input>` or `<textarea>`, not a wrapper around one |
+| `settleDelayMs` | `2000` | How long the tool waits after acting, so the page can update before the model continues. Lower it for controls that respond at once |
 
 ## Nesting
 
-Visible components can be nested: each one is wrapped in a `ReadableContext.Provider` so nesting can be detected. Only the outermost wrapper contributes its `outerHTML` to the system context; nested `makeAssistantVisible` wrappers suppress their own HTML to avoid duplication. Click and edit tools from nested components stay registered regardless.
+Wrap the container once and the controls inside it. Only the outermost visible component sends HTML, and inner ones still get their click and edit tools:
 
 ```tsx
-const VisibleCard = makeAssistantVisible(Card);
-const VisibleRow = makeAssistantVisible(Row, { clickable: true });
+import { VisibleButton, VisibleOrder } from "@/components/visible-controls";
 
-// Only VisibleCard's HTML is sent; VisibleRow rows are still clickable.
-<VisibleCard>
-  {rows.map((r) => (
-    <VisibleRow key={r.id} onClick={() => select(r.id)} />
-  ))}
-</VisibleCard>;
-```
-
-## Combining with instructions
-
-Visible HTML tells the assistant what is on screen; pair it with `useAssistantInstructions` so it knows how to act on what it sees.
-
-```tsx
-import {
-  makeAssistantVisible,
-  useAssistantInstructions,
-} from "@assistant-ui/react";
-
-const VisibleForm = makeAssistantVisible(CheckoutForm, { editable: true });
-
-function Checkout() {
-  useAssistantInstructions(
-    "Help the user fill out the checkout form. Read the form HTML, then use the edit tool to set field values.",
+export function OrderPanel({ onRefund }: { onRefund: () => void }) {
+  return (
+    <VisibleOrder>
+      <h2>Order 1042</h2>
+      <VisibleButton onClick={onRefund}>Request refund</VisibleButton>
+    </VisibleOrder>
   );
-
-  return <VisibleForm />;
 }
 ```
 
-## Notes
+Separate outermost components each send their own HTML, so wrapping every row of a long list makes a long prompt.
 
-- Context registration runs in an effect, so the HTML is captured from the mounted DOM (the wrapped element's `outerHTML`); it reflects the current render, not stale markup.
-- Clickable and editable rely on browser APIs (`document.querySelector`, DOM events), so the `click` and `edit` tools only run client-side.
+## Requirements and limits
+
+- The route has to forward both `system` and `tools`, and the runtime needs `sendAutomaticallyWhen`, as in [SKILL.md](../SKILL.md).
+- The HTML is read when a request is built. After a click, the model sees the new page only through the next request, which `sendAutomaticallyWhen` triggers.
+- `outerHTML` includes attributes and hidden elements. Do not wrap sections that hold tokens, private notes, or other users' data.
+- A click runs at once, with no approval. For anything the user could regret, give the model a tool with an approval step instead: [tools](../../tools/SKILL.md).
+- Pair it with a short instruction that says what the model may do with the controls.

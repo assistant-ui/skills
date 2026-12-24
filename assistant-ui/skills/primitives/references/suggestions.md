@@ -1,71 +1,67 @@
 # Suggestions
 
-Suggestions supply concise starter prompts before a conversation and contextual follow ups after one. Static suggestions live in `AuiConfig`; runtime suggestions live in `thread.suggestions`.
+Suggestions are prompts that the user can send with one click. There are two sources, and they differ in who provides them.
 
-## Contents
+| Source | Where it is set | Use it for |
+| --- | --- | --- |
+| Static | `Suggestions([...])` in the provider's `config` | Starters on the welcome screen |
+| Runtime | `s.thread.suggestions`, from a `suggestion` adapter or a `suggestions` option | Follow-ups that depend on the conversation |
 
-- [Static suggestions](#static-suggestions)
-- [Suggestion primitives](#suggestion-primitives)
-- [Follow up suggestions](#follow-up-suggestions)
-- [Suggestion adapters](#suggestion-adapters)
+## Welcome prompts
 
-## Static suggestions
+```tsx title="app/assistant.tsx"
+"use client";
 
-```tsx
 import {
   AssistantRuntimeProvider,
   AuiConfig,
   Suggestions,
 } from "@assistant-ui/react";
 import { useChatRuntime } from "@assistant-ui/ai-sdk";
+import { CustomThread } from "@/components/custom-thread";
 
-function RuntimeProvider({ children }: { children: React.ReactNode }) {
+export function Assistant() {
   const runtime = useChatRuntime();
   const config = AuiConfig({
     suggestions: Suggestions([
-      "Summarize this document",
+      "What can you do?",
       {
         title: "Plan a trip",
-        label: "three days in Kyoto",
-        prompt: "Plan a three day trip to Kyoto with food and transit recommendations.",
+        label: "for three days in Lisbon",
+        prompt: "Plan a three day trip to Lisbon.",
       },
     ]),
   });
 
   return (
     <AssistantRuntimeProvider runtime={runtime} config={config}>
-      {children}
+      <CustomThread />
     </AssistantRuntimeProvider>
   );
 }
 ```
 
-Pass strings when the displayed text should be the sent prompt. Pass an object when a short title and optional description should stand in for a longer prompt. `title` falls back to `prompt`, and `label` becomes the `SuggestionPrimitive.Description` content. Static configuration is best for an empty thread and takes precedence over runtime values in the suggestions scope.
+```tsx title="components/welcome.tsx"
+"use client";
 
-## Suggestion primitives
-
-```tsx
 import {
   AuiIf,
   SuggestionPrimitive,
   ThreadPrimitive,
 } from "@assistant-ui/react";
 
-function WelcomeSuggestions() {
+export function Welcome() {
   return (
     <AuiIf condition={(s) => s.thread.isEmpty}>
       <div className="grid gap-2 sm:grid-cols-2">
         <ThreadPrimitive.Suggestions>
           {() => (
-            <SuggestionPrimitive.Trigger send asChild>
-              <button className="rounded-lg border p-3 text-left">
-                <span className="block font-medium">
-                  <SuggestionPrimitive.Title />
-                </span>
-                <span className="block text-sm text-muted-foreground">
-                  <SuggestionPrimitive.Description />
-                </span>
-              </button>
+            <SuggestionPrimitive.Trigger
+              send
+              className="rounded-xl border p-3 text-start"
+            >
+              <SuggestionPrimitive.Title className="block font-medium" />
+              <SuggestionPrimitive.Description className="text-muted-foreground block" />
             </SuggestionPrimitive.Trigger>
           )}
         </ThreadPrimitive.Suggestions>
@@ -75,59 +71,116 @@ function WelcomeSuggestions() {
 }
 ```
 
-`ThreadPrimitive.Suggestions` establishes the suggestion scope for each item. `SuggestionPrimitive.Title`, `.Description`, and `.Trigger` read it. Pass `send` to send immediately, or omit it to place the prompt in the composer for editing. The empty thread condition dismisses the welcome grid after the first message without local state.
+`Description` shows the suggestion's `label`. A plain string is both title and prompt. To change the list with app state, pass a different array; a config built in render is fine.
 
-## Follow up suggestions
+## Send or fill in
 
-```tsx
-import { ThreadPrimitive } from "@assistant-ui/react";
-import { ThreadFollowupSuggestions } from "@/components/assistant-ui/elements/follow-up-suggestions.aui";
+| Props | A click |
+| --- | --- |
+| `send` | Sends the prompt at once and clears the composer |
+| `send clearComposer={false}` | Sends the prompt and keeps the user's draft |
+| none | Replaces the draft with the prompt, for editing first |
+| `clearComposer={false}` | Appends the prompt to the draft |
 
-function ThreadFooter() {
-  return (
-    <ThreadPrimitive.ViewportFooter>
-      <ThreadFollowupSuggestions />
-      <Composer />
-    </ThreadPrimitive.ViewportFooter>
-  );
-}
-```
+During a run, a sending suggestion joins the message queue and leaves the draft alone when the runtime has a queue, and is disabled when it does not. `isSendDisabled` also disables it.
 
-`ThreadFollowupSuggestions` reads `s.thread.suggestions`, renders one horizontally scrollable chip per follow up, and hides while the thread is empty or running. It has no props. Place it after messages and before the composer. Each chip displays `title` or `prompt`, displays the optional `label`, and sends the full `prompt` with `ThreadPrimitive.Suggestion send`.
+A suggestion object can carry `custom`. When it sends, that becomes the message's `metadata.custom`, so the backend can tell which one was picked. Filling the composer drops it.
 
-When static `Suggestions(...)` configuration exists, `ThreadPrimitive.Suggestions` reads that static list instead. Use `ThreadFollowupSuggestions` or `useAuiState((s) => s.thread.suggestions)` for runtime follow ups that must coexist with static welcome prompts.
+## Follow-ups after an answer
 
-## Suggestion adapters
+`createSuggestionAdapter` builds a prompt from the recent messages and asks your model for new suggestions after each turn. It works with `useChatRuntime` and `useLocalRuntime`:
 
-```tsx
+```tsx title="app/follow-up-assistant.tsx"
+"use client";
+
 import {
   AssistantRuntimeProvider,
   createSuggestionAdapter,
 } from "@assistant-ui/react";
 import { useChatRuntime } from "@assistant-ui/ai-sdk";
+import { CustomThread } from "@/components/custom-thread";
 
-function RuntimeProvider({ children }: { children: React.ReactNode }) {
-  const runtime = useChatRuntime({
-    adapters: {
-      suggestion: createSuggestionAdapter({
-        async complete({ prompt, signal }) {
-          const response = await fetch("/api/suggestions", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ prompt }),
-            signal,
-          });
-          return response.json();
-        },
-        count: 3,
-      }),
-    },
-  });
+const suggestion = createSuggestionAdapter({
+  count: 3,
+  async complete({ prompt, signal }) {
+    const response = await fetch("/api/suggestions", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ prompt }),
+      signal,
+    });
+    return (await response.json()) as string[];
+  },
+});
 
-  return <AssistantRuntimeProvider runtime={runtime}>{children}</AssistantRuntimeProvider>;
+export function FollowUpAssistant() {
+  const runtime = useChatRuntime({ adapters: { suggestion } });
+
+  return (
+    <AssistantRuntimeProvider runtime={runtime}>
+      <CustomThread />
+    </AssistantRuntimeProvider>
+  );
 }
 ```
 
-`createSuggestionAdapter` builds the transcript prompt and invokes `complete` after an assistant run settles. Forward `signal` so a new run can cancel generation. It accepts strings or `{ prompt, title?, label? }` records from the completion endpoint. With `adapters.suggestion`, the AI SDK runtime clears stale suggestions when a new run starts and replaces them with its next follow ups.
+```ts title="app/api/suggestions/route.ts"
+import { openai } from "@ai-sdk/openai";
+import { generateText, Output } from "ai";
+import { z } from "zod";
 
-For a local runtime, pass the same adapter as `adapters.suggestion` to `useLocalRuntime`. For an external store, provide its `suggestions` field from application state. Those follow ups stay under application control until that state changes.
+export async function POST(req: Request) {
+  const { prompt }: { prompt: string } = await req.json();
+
+  const { output } = await generateText({
+    model: openai("gpt-6-luna"),
+    prompt,
+    output: Output.object({
+      schema: z.object({ suggestions: z.array(z.string()).max(5) }),
+    }),
+    abortSignal: req.signal,
+  });
+
+  return Response.json(output.suggestions);
+}
+```
+
+If your app already knows what to offer, skip the adapter and pass `suggestions: [{ prompt, title?, label? }]` to `useChatRuntime` or `useExternalStoreRuntime`. With an adapter on `useChatRuntime`, that option is ignored.
+
+Render follow-ups from the thread state:
+
+```tsx title="components/follow-ups.tsx"
+"use client";
+
+import { AuiIf, ThreadPrimitive, useAuiState } from "@assistant-ui/react";
+
+export function FollowUps() {
+  const suggestions = useAuiState((s) => s.thread.suggestions);
+
+  return (
+    <AuiIf condition={(s) => !s.thread.isEmpty && !s.thread.isRunning}>
+      <div className="flex flex-wrap gap-2">
+        {suggestions.map(({ prompt, title, custom }) => (
+          <ThreadPrimitive.Suggestion
+            key={prompt}
+            prompt={prompt}
+            custom={custom}
+            send
+            className="rounded-full border px-3 py-1 text-sm"
+          >
+            {title ?? prompt}
+          </ThreadPrimitive.Suggestion>
+        ))}
+      </div>
+    </AuiIf>
+  );
+}
+```
+
+`npx shadcn@latest add @assistant-ui/follow-up-suggestions` installs a styled version, `ThreadFollowupSuggestions`.
+
+## Gotchas
+
+**Follow-ups never appear in `ThreadPrimitive.Suggestions`.** That iterator shows the static list when there is one, and the runtime's suggestions only without it. When an app has both, render follow-ups from `s.thread.suggestions` as above.
+
+**A single hard-coded prompt** needs no config: `<ThreadPrimitive.Suggestion prompt="Write a haiku" send>Write a haiku</ThreadPrimitive.Suggestion>`.

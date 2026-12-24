@@ -1,106 +1,178 @@
-# Encoders and Decoders
+# Encoders, decoders and chunks
 
-Every encoder turns an `AssistantStream` (a `ReadableStream<AssistantStreamChunk>`) into response bytes; every decoder turns bytes back into one. Pair the encoder a route used with the matching decoder on the read side.
+An `AssistantStream` is a `ReadableStream<AssistantStreamChunk>`. An encoder turns it into response bytes, and the matching decoder turns the bytes back into the same chunks. Open this page to read a stream yourself, to change its format, or to write one that no helper covers.
 
-| Class | Direction | Wire format | Content-Type | Home |
-| --- | --- | --- | --- | --- |
-| `DataStreamEncoder` / `DataStreamDecoder` | both | numbered-prefix lines (`0:`, `9:`, `aui-state:`, ...) | `text/plain; charset=utf-8` + `x-vercel-ai-data-stream: v1` | [data-stream.md](./data-stream.md) |
-| `AssistantTransportEncoder` / `AssistantTransportDecoder` | both | SSE, one JSON chunk per `data:` line, `[DONE]` terminated | `text/event-stream` | [assistant-transport.md](./assistant-transport.md) |
-| `PlainTextEncoder` / `PlainTextDecoder` | both | raw UTF-8 text, no structure | `text/plain; charset=utf-8` | this file |
-| `UIMessageStreamDecoder` | decode only | AI SDK UI message stream SSE | `text/event-stream` (set by the AI SDK response, not this class) | this file |
+## Pick the pair
 
-There is no `UIMessageStreamEncoder`: producing that format is the AI SDK's job (`toUIMessageStream` / `createUIMessageStreamResponse` / `result.toUIMessageStreamResponse()`, see [data-stream.md](./data-stream.md)); `assistant-stream` only decodes it back out.
+| Class | Direction | Content type | Loses |
+| --- | --- | --- | --- |
+| `DataStreamEncoder`, `DataStreamDecoder` | both | `text/plain; charset=utf-8`, plus `x-vercel-ai-data-stream: v1` | `providerMetadata`, and the start of a text or reasoning part |
+| `AssistantTransportEncoder`, `AssistantTransportDecoder` | both | `text/event-stream` | nothing: each chunk is one JSON event |
+| `UIMessageStreamDecoder` | decode only | `text/event-stream` | |
+| `PlainTextEncoder`, `PlainTextDecoder` | both | `text/plain; charset=utf-8` | everything except text |
 
-## PlainTextEncoder and PlainTextDecoder
+All come from `assistant-stream`. To write a UI message stream, use the AI SDK. This package only reads that format.
 
-The simplest possible wire format: only text deltas survive, everything else (tool calls, sources, files, reasoning, state) is dropped. Use it for a demo or a health check, not a real chat backend.
-
-```ts
-import { PlainTextEncoder, PlainTextDecoder } from "assistant-stream";
-
-const response = AssistantStream.toResponse(stream, new PlainTextEncoder());
-```
+`createAssistantStreamResponse` always uses `DataStreamEncoder`. For another format, build the stream and encode it:
 
 ```ts
-const decoder = new PlainTextDecoder();
-const assistantStream = decoder.readable; // pipe a byte ReadableStream through it
-```
+import {
+  AssistantStream,
+  AssistantTransportEncoder,
+  createAssistantStream,
+} from "assistant-stream";
 
-`PlainTextDecoder` (like the other decoders) is a `TransformStream`; pipe a byte stream through it or hand it to `AssistantStream.fromResponse`.
-
-## UIMessageStreamDecoder
-
-Decodes the AI SDK's UI message stream protocol into `AssistantStreamChunk`s. This is the format `result.toUIMessageStreamResponse()` and `toUIMessageStream`/`createUIMessageStreamResponse` produce, and the format `AssistantChatTransport` (`useChatRuntime`, see [setup](../../setup/SKILL.md)) speaks natively through the AI SDK's own `useChat`; reach for this decoder when you want to read that same response through `assistant-stream` yourself instead, for example inside a `LocalRuntime.ChatModelAdapter` or a `useDataStreamRuntime`-style custom client.
-
-```ts
-import { AssistantStream, UIMessageStreamDecoder } from "assistant-stream";
-
-const stream = AssistantStream.fromResponse(
-  response,
-  new UIMessageStreamDecoder({
-    onData: ({ name, data, transient }) => {
-      // custom `data-*` parts the AI SDK route wrote with a UIMessageStreamWriter
-    },
-  }),
-);
-
-for await (const chunk of stream) {
-  console.log(chunk);
+export function GET() {
+  const stream = createAssistantStream((controller) => {
+    controller.appendText("Hello");
+  });
+  return AssistantStream.toResponse(stream, new AssistantTransportEncoder());
 }
 ```
 
-`onData` is optional; without it, non-transient data parts still surface as ordinary `data` chunks on the decoded stream (`transient` ones are still passed to `onData` when provided, but never enqueued as a chunk). The decoder requires the terminal `[DONE]` marker, same as `AssistantTransportDecoder`.
+`createAssistantStreamController()` returns `[stream, controller]` instead of taking a callback. Use it when the writer is created later than the response, and call `controller.close()` yourself.
 
-## Writing a custom encoder or decoder
+An encoder or decoder instance belongs to one stream. Create a new one each time.
 
-Both are `ReadableWritablePair`s over `AssistantStreamChunk` on one side and `Uint8Array` on the other; an encoder additionally carries a `headers` property (copied onto the `Response` by `AssistantStream.toResponse`). Neither shape is exported by name, so a custom encoder just needs to match the structure; a plain `TransformStream` already does:
+## Read a stream
 
-```ts
+Inside a `ChatModelAdapter`, let the accumulator build the message. It yields a complete snapshot after every chunk, which is what `run` has to yield.
+
+```ts title="lib/chat-adapter.ts"
+import type { ChatModelAdapter } from "@assistant-ui/react";
+import {
+  AssistantMessageStream,
+  AssistantStream,
+  DataStreamDecoder,
+} from "assistant-stream";
+
+export const chatAdapter: ChatModelAdapter = {
+  async *run({ messages, abortSignal }) {
+    const response = await fetch("/api/chat", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ messages }),
+      signal: abortSignal,
+    });
+    if (!response.ok || !response.body) {
+      throw new Error(`Chat failed with status ${response.status}`);
+    }
+
+    const chunks = AssistantStream.fromResponse(
+      response,
+      new DataStreamDecoder(),
+    );
+    for await (const message of AssistantMessageStream.fromAssistantStream(
+      chunks,
+    )) {
+      yield message;
+    }
+  },
+};
+```
+
+This adapter does not run frontend tools. `useDataStreamRuntime` does, so prefer it when your endpoint speaks one of its two formats.
+
+`await AssistantMessageStream.fromAssistantStream(chunks).unstable_result()` waits for the end and returns the final message, which is handy in a test or a job. The method can change in any release.
+
+### Decoder options
+
+| Decoder | Options |
+| --- | --- |
+| `DataStreamDecoder` | `strict`, `maxLineLength` |
+| `AssistantTransportDecoder` | `strict`, `maxLineLength`, `maxEventLength` |
+| `UIMessageStreamDecoder` | `onData`, `maxLineLength`, `maxEventLength` |
+
+- `strict` defaults to true. In `DataStreamDecoder`, an unknown prefix, a value of the wrong shape or a repeated tool call id then errors the stream. With `strict: false` it is logged and dropped.
+- `AssistantTransportDecoder` drops an invalid chunk with a warning in both modes. There, `strict` decides whether a missing `data: [DONE]` or a named event is an error (`Stream ended abruptly without receiving [DONE] marker`) or a warning. `UIMessageStreamDecoder` always requires `[DONE]`.
+- The limits default to 16 MiB. A base64 file in one frame can reach them, so send a URL.
+- `onData` receives the `data-*` parts that an AI SDK route writes. Parts marked `transient` go only there.
+
+## Chunk types
+
+Every chunk has a `path`. It is `[]` for the message as a whole, and `[2]` for something that belongs to the third part. The controller sets it for you, except in `enqueue`.
+
+| `type` | Fields | Meaning |
+| --- | --- | --- |
+| `part-start` | `part` | Opens a part. `path` is `[]`. |
+| `text-delta` | `textDelta` | Text, reasoning, or tool arguments, depending on the part |
+| `tool-call-args-text-finish` | | The arguments are complete |
+| `tool-call-approval` | `approval: { id, approved?, reason?, prompt? }` | Asks for a decision, or records one |
+| `result` | `result`, `isError`, `isPreliminary?`, `artifact?`, `modelContent?`, `messages?` | Tool result |
+| `part-finish` | | Closes a part |
+| `step-start` | `messageId` | A model call begins |
+| `step-finish` | `finishReason`, `usage`, `isContinued` | A model call ends |
+| `step-reset` | | Drops the parts since the last `step-start` |
+| `message-finish` | `finishReason`, `usage` | The message ends |
+| `error` | `error`, `code?`, `severity?` | The message fails |
+| `data` | `data` | An array of app data for the message |
+| `annotations` | `annotations` | An array of annotations for the message |
+| `update-state` | `operations` | Changes to a mirrored state |
+
+`finishReason` is `stop`, `length`, `content-filter`, `tool-calls`, `error`, `other` or `unknown`. `stop` and `unknown` complete the message, `tool-calls` leaves it waiting for tools, and the others mark it incomplete.
+
+The `part` of a `part-start` has a `type` of `text`, `reasoning`, `tool-call`, `source`, `file` or `data`, and an optional `parentId`.
+
+### Real bytes
+
+`AssistantTransportEncoder` for a tool call and a finish:
+
+```text
+data: {"type":"part-start","part":{"type":"tool-call","toolName":"get_weather","toolCallId":"call_1"},"path":[]}
+
+data: {"type":"text-delta","path":[2],"textDelta":"{\"city\":"}
+
+data: {"type":"text-delta","path":[2],"textDelta":"\"Oslo\"}"}
+
+data: {"type":"result","path":[2],"result":{"tempC":4},"isError":false}
+
+data: {"type":"tool-call-args-text-finish","path":[2]}
+
+data: {"type":"part-finish","path":[2]}
+
+data: {"type":"message-finish","path":[],"finishReason":"stop","usage":{"inputTokens":12,"outputTokens":34}}
+
+data: [DONE]
+
+```
+
+The same stream in the data stream format is in [data-stream](./data-stream.md#wire-format).
+
+## Write your own encoder
+
+An encoder is a transform from chunks to bytes with optional `headers`. `AssistantStream.toResponse` copies the headers onto the response.
+
+```ts title="lib/ndjson-encoder.ts"
 import type { AssistantStreamChunk } from "assistant-stream";
 
-class NdjsonEncoder extends TransformStream<AssistantStreamChunk, Uint8Array> {
+export class NdjsonEncoder extends TransformStream<
+  AssistantStreamChunk,
+  Uint8Array<ArrayBuffer>
+> {
   headers = new Headers({ "Content-Type": "application/x-ndjson" });
 
   constructor() {
-    const textEncoder = new TextEncoder();
+    const encoder = new TextEncoder();
     super({
       transform(chunk, controller) {
-        controller.enqueue(textEncoder.encode(JSON.stringify(chunk) + "\n"));
+        controller.enqueue(encoder.encode(`${JSON.stringify(chunk)}\n`));
       },
     });
   }
 }
 ```
 
-A decoder is the same shape without `headers`: `ReadableWritablePair<AssistantStreamChunk, Uint8Array>`, transforming in the opposite direction.
+## Debug a stream
 
-## Accumulating a stream into a message
+Look at the bytes before you suspect the decoder:
 
-Most of the time a component reads a stream chunk by chunk, but for logging, testing, or a non-streaming consumer, accumulate the whole thing into a final `AssistantMessage`:
-
-```ts
-import { AssistantMessageStream } from "assistant-stream";
-
-const messageStream = AssistantMessageStream.fromAssistantStream(assistantStream);
-const finalMessage = await messageStream.unstable_result();
+```bash
+curl -N -i http://localhost:3000/api/chat \
+  -H 'Content-Type: application/json' \
+  -d '{"messages":[{"role":"user","content":[{"type":"text","text":"Hi"}]}],"tools":{}}'
 ```
 
-`AssistantMessageAccumulator` is the underlying `TransformStream<AssistantStreamChunk, AssistantMessage>` if you want the intermediate snapshots (one `AssistantMessage` per accumulated chunk) rather than only the final one. Every accumulated part is one of six `AssistantMessagePart` variants, keyed by `type`: `TextPart`, `ReasoningPart` (`unstable_summary?`), `ToolCallPart` (`toolCallId, toolName, argsText, args, state: "partial-call" | "call" | "result"`, plus `result`/`artifact`/`isError`/`modelContent` once settled), `SourcePart`, `FilePart`, and `DataPart`, all carrying an optional `parentId`.
-
-## Debugging a stream
-
-Log the raw bytes before assuming a decoder bug:
-
-```ts
-const response = await fetch("/api/chat");
-const reader = response.body?.getReader();
-const decoder = new TextDecoder();
-
-while (reader) {
-  const { done, value } = await reader.read();
-  if (done) break;
-  console.log("Raw:", decoder.decode(value));
-}
-```
-
-Check `Content-Type` against the table above rather than assuming `text/event-stream`; `DataStreamEncoder` and `PlainTextEncoder` both send `text/plain`. A stream that looks correct in the raw log but never updates the UI is usually a client-side protocol mismatch (wrong decoder, or a `protocol` override left in place on `useDataStreamRuntime` after the backend changed).
+1. Compare the headers with the table at the top. The data stream is `text/plain`, not `text/event-stream`.
+2. Watch the timing. If everything arrives at once, a proxy, a compression middleware or the server framework is buffering.
+3. Check the end. Server-sent events must end with `[DONE]`. If curl does not return, a part is still open.
+4. Look for warnings in the console that start with `Dropped invalid`. A frame whose JSON does not parse is dropped with that warning, in strict mode too.

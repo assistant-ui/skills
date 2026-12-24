@@ -1,197 +1,159 @@
 ---
 name: setup
-description: "Installs and configures assistant-ui with the `assistant-ui` CLI (`create`, `init`, `add`, `update`, `upgrade`, `codemod`, `doctor`, `info`, `mcp`, `agent`) and picks the runtime adapter for a backend. Use for first-time install (`npx assistant-ui@latest create`, templates, `--example` scaffolds), adding to an existing Next.js app (`init`), or keeping an install current. Covers the runtime hook per backend: `useChatRuntime` (AI SDK v7), `useLangGraphRuntime`, `useStreamRuntime` (LangChain), `useAdkRuntime`, `useA2ARuntime`, `useAgUiRuntime`, `useEveAgentRuntime`, `useOpenCodeRuntime`, `useLocalRuntime`, `useExternalStoreRuntime`, `useDataStreamRuntime`, and `useAssistantTransportRuntime`, plus wiring guides for Mastra, Cloudflare Agents, Claude Managed Agents, LLM gateways, and Electron, the Expo (`--native`) and React Ink (`--ink`) scaffolds, and the hosted MCP docs server. Once a runtime exists, use elements for the styled Thread, runtime for hooks and adapters, and update for a deep migration."
+description: "Installs assistant-ui in a new or existing app and connects it to a backend. Use to add an AI chat UI to a project, to run the `assistant-ui` CLI (`setup`, `create`, `init`, `add`, `doctor`), when `init`, `create` or `add` stops with exit code 2, or to pick and wire a runtime: AI SDK (`useChatRuntime`), LangGraph, LangChain, Google ADK, A2A, AG-UI, Eve, Flue, OpenCode, Pi, Mastra, Cloudflare Agents, Claude Managed Agents, OpenAI Agents SDK, Pydantic AI, or a custom API. Also covers TanStack Start and Vite, Electron, Tauri, VS Code extensions, LLM gateways and DevTools. For styling the installed chat use elements; for moving an old version forward use update."
 license: MIT
 ---
 
 # assistant-ui Setup
 
-**Always consult [assistant-ui.com/llms.txt](https://www.assistant-ui.com/llms.txt) for the latest API.**
+A working chat needs three things: the styled components copied into the project, a runtime hook that connects them to a backend, and the backend itself. This skill gets all three in place.
 
-The `assistant-ui` CLI scaffolds projects, adds components, and keeps an install current. This skill covers the CLI end to end and the decision of which runtime adapter to wire up next; installing the styled UI itself is [elements](../elements/SKILL.md).
+Written for the 0.16 release line. If the project has other versions installed, trust the types in its node_modules, then the docs: add .mdx to any docs URL for Markdown, or start at [llms.txt](https://www.assistant-ui.com/llms.txt).
 
-## References
+## Choose how to install
 
-- [./references/ai-sdk.md](./references/ai-sdk.md) -- `@assistant-ui/ai-sdk` (v7): transport, frontend tools, multi-step, approval, quote context, token usage, history, `useAISDKRuntime`
-- [./references/ai-sdk-legacy.md](./references/ai-sdk-legacy.md) -- pinned `@assistant-ui/react-ai-sdk` (v6, v5) and `@assistant-ui/react-data-stream` (v4) setups
-- [./references/langgraph.md](./references/langgraph.md) -- `@assistant-ui/react-langgraph`: streaming, interrupts, message editing, threads, agent state
-- [./references/langchain.md](./references/langchain.md) -- `@assistant-ui/react-langchain`: the `useStream`-based LangGraph adapter, and its comparison to react-langgraph
-- [./references/google-adk.md](./references/google-adk.md) -- `@assistant-ui/react-google-adk`: streaming, tool confirmations, auth flows, input requests, artifacts
-- [./references/a2a.md](./references/a2a.md) -- `@assistant-ui/react-a2a`: `A2AClient`, task states, artifacts, multi-tenancy
-- [./references/ag-ui.md](./references/ag-ui.md) -- `@assistant-ui/react-ag-ui`: agent state, interrupts, subagent nesting, custom events
-- [./references/eve.md](./references/eve.md) -- `@assistant-ui/eve`: sessions, connector authorization, `withEve` + `withAui`
-- [./references/opencode.md](./references/opencode.md) -- `@assistant-ui/react-opencode`: permissions, questions, sub-agent tasks, session extras
-- [./references/claude-managed-agents.md](./references/claude-managed-agents.md) -- wiring Anthropic Managed Agents sessions through `useExternalStoreRuntime`
-- [./references/custom-backend.md](./references/custom-backend.md) -- `useLocalRuntime` and `useExternalStoreRuntime` for a backend with no dedicated adapter
-- [./references/tanstack.md](./references/tanstack.md) -- Vite + TanStack Router/Start setup
-- [./references/mastra.md](./references/mastra.md) -- Mastra full-stack and separate-server patterns over the AI SDK runtime
-- [./references/cloudflare-agents.md](./references/cloudflare-agents.md) -- Durable Object agents via `@cloudflare/ai-chat` and `useAISDKRuntime`
-- [./references/providers.md](./references/providers.md) -- LLM gateways, a ChatGPT/Codex subscription for local dev, and Electron
-- [./references/devtools.md](./references/devtools.md) -- `@assistant-ui/react-devtools`, `DevToolsModal`, custom plugins
+| Situation | Do this |
+| --- | --- |
+| First install, in an empty folder or an existing app | `npx assistant-ui@latest setup`, in the background |
+| The same, with nobody there to answer questions | `npx assistant-ui@latest setup --unattended`, in the background |
+| The user named a template, example or component, or the app already has assistant-ui and needs one more component | `create` or `add` with `--force` |
+| The guided setup cannot run (no network access to assistant-ui.com) or the user wants to do it by hand | [By hand](#by-hand) |
 
-## CLI decision flow
+`init`, `create` and `add` stop with exit code 2 when a coding agent runs them. They run normally while a `setup` session is active in the same folder or a parent of it, and otherwise need `--force` (or `ASSISTANT_UI_ALLOW_AGENT=1`). Pass it when the user asked for that specific command or change, not to get around the guided setup.
 
-- New app / empty directory: `npx assistant-ui@latest create <name>`
-- Existing project with a `package.json`: `npx assistant-ui@latest init`
-- Add one or more styled components to a project that already has a runtime: `npx assistant-ui@latest add <items...>` (see [elements](../elements/SKILL.md))
-- Bump `@assistant-ui/*` versions: `npx assistant-ui@latest update`
-- Migrate across a breaking release: `npx assistant-ui@latest upgrade` (see [update](../update/SKILL.md) for the full migration map)
-- Connect an editor to the docs: `npx assistant-ui@latest mcp`
-- Collect environment info for a bug report: `npx assistant-ui@latest info`
-- Diagnose version drift or a broken install: `npx assistant-ui@latest doctor`
-- Open Claude Code with these skills preloaded: `npx assistant-ui@latest agent "add a chat sidebar"`
+## Guided setup
 
-## create
+`setup` plans the install with you, installs the prestyled components, and shows the user your questions, the plan and your progress on a web page. It is the live connection to that page and runs until the install ends, often ten minutes or more, so a foreground call dies at your tool's timeout. Start it as a background task (Claude Code: Bash with `run_in_background`), or:
 
 ```bash
-npx assistant-ui@latest create my-app
-npx assistant-ui@latest create my-app -t cloud-clerk
-npx assistant-ui@latest create my-app -e with-langgraph
-npx assistant-ui@latest create my-app --native   # Expo, equivalent to -e with-expo
-npx assistant-ui@latest create my-app --ink      # React Ink, equivalent to -e with-react-ink
+log=$(mktemp); echo "$log"
+npx assistant-ui@latest setup > "$log" 2>&1 &
 ```
 
-Templates (`-t, --template`):
+Then read its output. It starts with the setup's own URL and complete instructions for this install. They match the released CLI, so follow them over anything here. The shape is always the same:
 
-| Template | Contents |
-| --- | --- |
-| `default` | Vercel AI SDK, `useChatRuntime` |
-| `minimal` | Bare-bones starting point with local components |
-| `cloud` | AssistantCloud-backed persistence |
-| `cloud-clerk` | AssistantCloud persistence with Clerk auth |
-| `langchain` | LangGraph starter on the `@assistant-ui/react-langchain` adapter |
-| `mcp` | MCP tools plus the MCP Apps renderer |
-| `eve` | Eve agent on `eve/next` |
+1. **Leave the process running.** Later output is one JSON array of events per line. New lines do not wake you, so read them between other commands. If the process dies, reconnect with `npx assistant-ui@latest setup <url> stream`, again in the background.
+2. **Run each step in another shell** as `npx assistant-ui@latest setup <url> <command>`. Write it out in full each time: zsh does not split an unquoted variable, so `$S status` fails.
+3. **Plan before you change anything.** Read the project, `ask` only what it does not answer, and submit `plan --file plan.md --wait`. Install steps are refused until the user approves.
+4. **Install.** Declare steps with `add-step` and report them with `step <id> active` and `step <id> done`. During this time `init`, `create` and `add` work without `--force`.
+5. **Finish** with `done --summary "..." --preview http://localhost:3000` and leave the dev server running. The user closes the setup or sends a follow-up on the stream.
 
-There is no `langgraph` template; the LangGraph-backed starter is `langchain` (`react-langchain`), and `-e with-langgraph` scaffolds the raw `@assistant-ui/react-langgraph` adapter instead.
+Do not end your turn to wait for an answer, because nothing resumes you. Block with `wait <input-id>`, `plan --wait` or `ask --wait`. Each gives up after 100 seconds with `"status":"waiting"` and a `next` command: run that, and do not ask or submit again. An `input.needed` event means the user is not on the page. Do what its message says, usually asking in your own conversation and passing the reply on with its `answer` command.
 
-Examples (`-e, --example`), each a full feature demo:
+If the user enters an API key on the page, you never see it. Write it to the project with `env <input-id> OPENAI_API_KEY --file .env.local`.
 
-| Example | Demonstrates |
-| --- | --- |
-| `with-ai-sdk-v7` | Vercel AI SDK v7 |
-| `with-eve` | Eve agent integration |
-| `with-artifacts` | HTML artifact rendering with live preview |
-| `with-langgraph` | LangGraph agent with custom tools |
-| `with-google-adk` | Google ADK agent |
-| `with-ag-ui` | AG-UI protocol |
-| `with-cloud` | AssistantCloud persistence |
-| `with-assistant-transport` | Custom backend via Assistant Transport |
-| `with-resumable-stream` | Resumable stream that survives a reload mid-response |
-| `with-chain-of-thought` | Reasoning, tool calls, source citations |
-| `with-external-store` | External message store |
-| `with-interactables` | AI-driven interactive UI components |
-| `with-openui` | OpenUI generative UI |
-| `with-custom-thread-list` | Custom thread list UI |
-| `with-react-hook-form` | React Hook Form integration |
-| `with-ffmpeg` | FFmpeg video processing tool |
-| `with-elevenlabs-conversational` | Realtime voice, ElevenLabs |
-| `with-livekit` | Realtime voice, LiveKit |
-| `with-elevenlabs-scribe` | Voice transcription, ElevenLabs |
-| `with-expo` | Expo / React Native (also `--native`) |
-| `with-react-ink` | Terminal UI chat (also `--ink`) |
-| `with-react-router` | React Router v7 |
-| `with-tanstack` | TanStack Start |
+With `--unattended`, decide every choice yourself, approve your own plan with `answer plan approve`, skip steps that need a person, and end your reply with what is left for the user. `--no-open` never opens a browser. `--products <slugs>` installs other items from [the catalog](https://www.assistant-ui.com/catalog.md). To stop early, run `setup <url> cancel`, then end the process.
 
-Other flags: `-p, --preset <name-or-url>` applies a playground preset (e.g. `chatgpt`) via `shadcn add` after scaffolding, and may combine with `--template` but not with `--example`, `--native`, or `--ink`; `--use-npm` / `--use-pnpm` / `--use-yarn` / `--use-bun` pin the package manager; `--skip-install` skips installing packages; `--skills` / `--no-skills` add or skip this repository's agent skills (prompted when omitted in a TTY). In a non-interactive shell, an omitted `-t`/`-e` defaults to the `default` template, and an omitted project directory defaults to `my-aui-app`.
-
-## init
+## Direct commands
 
 ```bash
-npx assistant-ui@latest init
+npx assistant-ui@latest create my-app -t default --force    # new project
+npx assistant-ui@latest init --yes --force                  # existing Next.js app without components.json
+npx assistant-ui@latest add thread thread-list --force      # components only
 ```
 
-For an **existing** project with a `package.json`: detects the project, runs `shadcn add` for the quick-start component, adds the default components, and configures TypeScript paths. Flags: `-y, --yes` skips the confirmation prompt (use it in CI or an agent shell), `-o, --overwrite` replaces existing files, `-c, --cwd <dir>` picks the project, `--use-npm` / `--use-pnpm` / `--use-yarn` / `--use-bun` pin the package manager, and `--skip-install` skips installing packages. Run without a `package.json` and it forwards to `create` instead.
+- **`create`** needs a new or empty directory. Without a terminal it does not prompt: it uses the `default` template, the directory `my-aui-app`, and also installs the agent skills (`--no-skills` skips them). Use one of `-t`, `-e`, `--native` or `--ink`. `--preset <name-or-url>` works alone or with `-t`.
+- **`init`** runs `shadcn init`, adds the thread, `app/assistant.tsx` and `app/api/chat/route.ts`, and renders `<Assistant />` on the home page if that is still the create-next-app starter. Without a terminal it needs `--yes`. It does nothing when `components.json` exists, and runs `create` when there is no `package.json`.
+- **`add`** copies components into `components/assistant-ui/elements/`. It does not add a runtime or a route. In a project that depends on `react-native` it installs the native versions.
 
-## add
+Templates for `-t`: `default` (AI SDK), `minimal` (AI SDK, components kept local), `cloud`, `cloud-clerk`, `cloud-harness` (use `npx assistant-ui@latest cloud setup <dir>`, which also provisions it), `langchain`, `mcp`, `eve`, `vscode`.
+
+`-e` starts from a complete app for one backend or feature. [Working examples by need](./references/examples.md) lists them, with more to read on GitHub.
+
+## By hand
+
+This path uses only the shadcn CLI, so the agent gate does not apply. If the project has no `components.json`, run `npx shadcn@latest init --defaults --yes` first. Then register the assistant-ui registry; the `{style}` part selects the Base UI or Radix version that matches the project:
+
+```json title="components.json"
+{
+  "registries": {
+    "@assistant-ui": "https://r.assistant-ui.com/styles/{style}/{name}.json"
+  }
+}
+```
 
 ```bash
-npx assistant-ui@latest add thread thread-list
+npx shadcn@latest add @assistant-ui/thread @assistant-ui/thread-list
+npm install @assistant-ui/react @assistant-ui/ai-sdk ai @ai-sdk/openai zod
 ```
 
-Once a runtime is wired up, `add` fetches styled components from the assistant-ui registry (`r.assistant-ui.com`), installing their npm dependencies and TypeScript types and resolving registry dependencies (`thread` also pulls `markdown-text`, `tool-fallback`, `reasoning`, and more). `-y, --yes` skips the confirmation prompt (default `true`), `-o, --overwrite` replaces existing files, and `-p, --path` retargets the install directory. See [elements](../elements/SKILL.md) for the full catalog, the runtime-connected (`.aui`) versus standalone split, and the Radix/Base UI style-aware registry URL.
-
-## Keeping an install current
-
-| Command | Purpose |
-| --- | --- |
-| `assistant-ui update [--dry]` | Bump every installed `@assistant-ui/*` package to latest; `--dry` prints the command instead of running it |
-| `assistant-ui upgrade [-d] [-p] [--verbose]` | Run every bundled codemod for the current major in order; `-d` dry-runs, `-p` prints transformed files |
-| `assistant-ui codemod <name> <source> [-d] [-p]` | Run one named codemod instead of the full upgrade sequence |
-| `assistant-ui mcp [--cursor\|--windsurf\|--vscode\|--zed\|--claude-code\|--claude-desktop]` | Register the hosted MCP docs endpoint (`https://www.assistant-ui.com/mcp`) for the named IDE, or the local `@assistant-ui/mcp-docs-server` stdio server for Zed and Claude Desktop, which only launch local servers |
-| `assistant-ui info` | Print CLI, OS, package manager, framework, installed `@assistant-ui/*`/ecosystem versions, as a paste-ready block for a bug report |
-| `assistant-ui doctor [--no-network]` | Diagnose an existing install (version drift across `@assistant-ui/*` packages, misconfiguration); `--no-network` skips the npm registry check for latest versions |
-| `assistant-ui agent "<prompt>" [--dry]` | Launch Claude Code preloaded with the assistant-ui skills and the given prompt; `--dry` prints the command instead of running it |
-
-Never run `codemod v0-8/ui-package-split` against a current (0.15.x) install; its `@assistant-ui/react-ui` destination predates the current runtime and `upgrade` already excludes it. For the full version table, migration order, and 0.15.x follow-up moves (registry paths, `AuiConfig`, `threads.selectionChanged`), see [update](../update/SKILL.md).
+Finish with the route and page from [ai-sdk.md](./references/ai-sdk.md), or the runtime your backend needs. `shadcn` may tell you to wrap the layout in `TooltipProvider`; the assistant-ui components bring their own.
 
 ## Pick a runtime
 
-By framework, when one already fits:
+Match the backend the project already has. With no agent framework, use the AI SDK.
 
-| Backend | Hook | Package | Reference |
-| --- | --- | --- | --- |
-| Vercel AI SDK v7 | `useChatRuntime` | `@assistant-ui/ai-sdk` | [ai-sdk.md](./references/ai-sdk.md) |
-| LangGraph Cloud (raw SDK) | `useLangGraphRuntime` | `@assistant-ui/react-langgraph` | [langgraph.md](./references/langgraph.md) |
-| LangGraph Cloud (`useStream`) | `useStreamRuntime` | `@assistant-ui/react-langchain` | [langchain.md](./references/langchain.md) |
-| Google ADK (JS or Python) | `useAdkRuntime` | `@assistant-ui/react-google-adk` | [google-adk.md](./references/google-adk.md) |
-| A2A v1.0 agent server | `useA2ARuntime` | `@assistant-ui/react-a2a` | [a2a.md](./references/a2a.md) |
-| AG-UI agent server | `useAgUiRuntime` | `@assistant-ui/react-ag-ui` | [ag-ui.md](./references/ag-ui.md) |
-| Eve (`eve/next`) | `useEveAgentRuntime` | `@assistant-ui/eve` | [eve.md](./references/eve.md) |
-| OpenCode server (experimental) | `useOpenCodeRuntime` | `@assistant-ui/react-opencode` | [opencode.md](./references/opencode.md) |
-| Claude Managed Agents session | `useExternalStoreRuntime` + `useRemoteThreadListRuntime` | `@assistant-ui/react` (no dedicated adapter) | [claude-managed-agents.md](./references/claude-managed-agents.md) |
-
-By need, when no framework adapter fits (full decision tree in [custom-backend.md](./references/custom-backend.md)):
-
-| You need | Hook | Reference |
+| Backend | Hook | Package |
 | --- | --- | --- |
-| A `fetch` call to your API; the runtime owns state | `useLocalRuntime` | [custom-backend.md](./references/custom-backend.md) |
-| Messages already live in redux, zustand, tanstack-query | `useExternalStoreRuntime` | [custom-backend.md](./references/custom-backend.md) |
-| Backend already emits the data stream protocol | `useDataStreamRuntime` | [../streaming/SKILL.md](../streaming/SKILL.md) |
-| Backend streams full agent-state snapshots, or needs bidirectional commands | `useAssistantTransportRuntime` | [../streaming/SKILL.md](../streaming/SKILL.md) |
+| [Vercel AI SDK](./references/ai-sdk.md), or any route that returns its UI message stream | `useChatRuntime` | `@assistant-ui/ai-sdk` |
+| [LangGraph](./references/langchain.md) through `useStream` from `@langchain/react` | `useStreamRuntime` | `@assistant-ui/react-langchain` |
+| [LangGraph](./references/langgraph.md) through the LangGraph SDK, or your own event stream | `useLangGraphRuntime` | `@assistant-ui/react-langgraph` |
+| [Google ADK](./references/google-adk.md), JavaScript or Python | `useAdkRuntime` | `@assistant-ui/react-google-adk` |
+| [AG-UI](./references/ag-ui.md) agent server | `useAgUiRuntime` | `@assistant-ui/react-ag-ui` |
+| [A2A](./references/a2a.md) agent server | `useA2ARuntime` | `@assistant-ui/react-a2a` |
+| [Eve](./references/eve.md) | `useEveAgentRuntime` | `@assistant-ui/eve` |
+| [Flue](./references/flue.md) | `useFlueRuntime` | `@assistant-ui/flue` |
+| [OpenCode](./references/opencode.md) server | `useOpenCodeRuntime` | `@assistant-ui/react-opencode` |
+| [Pi](./references/pi.md) coding agent | `usePiRuntime` | `@assistant-ui/react-pi` |
+| [Mastra](./references/mastra.md) | `useChatRuntime` | `@assistant-ui/ai-sdk` |
+| [Cloudflare Agents](./references/cloudflare-agents.md) | `useAISDKRuntime` | `@assistant-ui/ai-sdk` |
+| [Claude Managed Agents](./references/claude-managed-agents.md) | `useExternalStoreRuntime` | `@assistant-ui/react` |
+| [Pydantic AI](./references/agent-sdks.md) | `useAgUiRuntime` | `@assistant-ui/react-ag-ui` |
+| [OpenAI Agents SDK](./references/agent-sdks.md), TypeScript | `useChatRuntime` | `@assistant-ui/ai-sdk` |
+| [OpenAI Agents SDK](./references/agent-sdks.md), Python | `useDataStreamRuntime` | `@assistant-ui/react-data-stream` |
 
-Framework and provider wiring guides, all layered on the AI SDK runtime above rather than a dedicated adapter: [mastra.md](./references/mastra.md) (full-stack or separate server), [cloudflare-agents.md](./references/cloudflare-agents.md) (Durable Object agents), and [providers.md](./references/providers.md) (LLM gateways for routing and BYOK, a ChatGPT/Codex subscription for local dev without an API key, and Electron's hosted-backend versus local-main-process split).
+No framework in the list? Decide by who owns the messages and the wire format; [custom-backend](./references/custom-backend.md) has the code:
 
-## Platform targets
+| You have | Hook |
+| --- | --- |
+| An API you call per turn, in any format | `useLocalRuntime` |
+| Messages already in Redux, Zustand, TanStack Query or a server log | `useExternalStoreRuntime` |
+| A backend that emits the data stream protocol, or a Python server that can | `useDataStreamRuntime` |
+| An agent whose state should show in the UI, or that takes custom commands | `useAssistantTransportRuntime` |
 
-| Target | Package | Scaffold | Skill |
-| --- | --- | --- | --- |
-| Web (React) | `@assistant-ui/react` | `create` | this skill, [elements](../elements/SKILL.md) |
-| Expo / React Native | `@assistant-ui/react-native` + `@assistant-ui/metro` | `create <name> --native` (or `-e with-expo`) | [react-native](../react-native/SKILL.md) |
-| Terminal | `@assistant-ui/react-ink` + `@assistant-ui/react-ink-markdown` | `create <name> --ink` (or `-e with-react-ink`) | [ink](../ink/SKILL.md) |
+Whatever you pick, the UI code is the same: create the runtime, pass it to `AssistantRuntimeProvider`, render `Thread` inside.
 
-Vite-based web apps (TanStack Start, plain Vite, Nuxt) are not a `create` template; see [tanstack.md](./references/tanstack.md) for manual setup and the `aui()` compiler plugin from `@assistant-ui/vite`.
+## Other targets
 
-## Common Gotchas
+| Target | Start with |
+| --- | --- |
+| Expo or React Native | `create my-app --native`, then the [react-native](../react-native/SKILL.md) skill. `useChatRuntime` and most adapters above work there too, pointed at an absolute URL |
+| Terminal | `create my-app --ink`, then the [ink](../ink/SKILL.md) skill |
+| Vue 3 or Nuxt | The [vue](../vue/SKILL.md) skill |
+| Solid 2 | The [solid](../solid/SKILL.md) skill |
+| Svelte 5 or SvelteKit | The [svelte](../svelte/SKILL.md) skill |
+| TanStack Start, React Router, plain Vite | [tanstack](./references/tanstack.md) |
+| Electron, Tauri, VS Code extension | [desktop](./references/desktop.md) |
 
-**`npx assistant-ui create` picks the default template with no prompt**
-- Stdin is not a TTY (CI, an agent shell). Pass `-t`/`-e` explicitly instead of relying on the interactive picker.
+The CLI scaffolds React, React Native and Ink only. Other frameworks, such as Angular, have no binding: mount the React chat in an element of the page, or tell the user.
 
-**"Only one scaffold selector can be provided"**
-- `--template`, `--example`, `--native`, and `--ink` are mutually exclusive. `--preset` may pair with `--template` but not with the other three.
+## Check an install
 
-**`init` hangs in CI or an agent shell**
-- Pass `-y, --yes` so it skips its confirmation prompt; add `-o, --overwrite` when it should replace files a previous run left behind.
+`assistant-ui doctor` lists duplicate and outdated assistant-ui packages and exits 1 on duplicates. `assistant-ui info` prints versions for a bug report. `assistant-ui mcp --claude-code` (or `--cursor`, `--vscode`, `--windsurf`, `--zed`, `--claude-desktop`) connects an editor to the docs server. None of these is gated. To raise versions, use the [update](../update/SKILL.md) skill.
 
-**A dependency on `@assistant-ui/styles` or `@assistant-ui/react-ui` fails to resolve or install**
-- Both packages are retired (`@assistant-ui/styles` is marked deprecated on npm). Styling now comes from the elements the CLI copies into your project; remove the dependency and run `npx assistant-ui@latest add thread`.
+## Gotchas
 
-**`Cannot find module '@/components/assistant-ui/thread'`**
-- Components moved under `elements/` with a `.aui` suffix on runtime-connected files: `@/components/assistant-ui/elements/thread.aui`. See [elements](../elements/SKILL.md).
+- **`init` prints "Project is already initialized" and nothing changed.** The project has a `components.json`. Add the thread as shown in [By hand](#by-hand) and write the route and page yourself.
+- **`Module not found: @/components/assistant-ui/elements/thread.aui`.** The component is not installed, or `@/*` in `tsconfig.json` points elsewhere. Runtime-connected components end in `.aui`.
+- **Components fail to compile against `components/ui`.** The Radix version landed in a Base UI project or the reverse. Commit, set the registry URL above, and add the components again with `--overwrite`, which replaces edited files; [elements](../elements/SKILL.md#update-a-copied-element) shows how to keep edits.
+- **`create` ends with "Project created with missing components".** The project is there. Run the retry command it prints from the project folder.
+- **`setup` is an unknown command.** npx used a cached version: `npx -y --prefer-online assistant-ui@latest setup`.
+- **The chat ignores a tool, or stops after one runs.** This is runtime wiring, not install; see the gotchas in [ai-sdk.md](./references/ai-sdk.md).
 
-**`add` reinstalls a component you already customized**
-- Pass `-o, --overwrite` deliberately, or move your edits aside first; a plain `add` skips a file that already exists.
+## References
 
-**Registry install fails mid-`create`**
-- `create` still finishes the project; rerun the printed retry command from the project directory once the registry or network issue clears.
+- [ai-sdk](./references/ai-sdk.md): route, page, request body, tools, approvals, history and options. Open it for most web apps.
+- [custom-backend](./references/custom-backend.md): your own API, message store or protocol.
+- [langgraph](./references/langgraph.md), [langchain](./references/langchain.md), [google-adk](./references/google-adk.md), [a2a](./references/a2a.md), [ag-ui](./references/ag-ui.md), [eve](./references/eve.md), [flue](./references/flue.md), [opencode](./references/opencode.md), [pi](./references/pi.md): the adapter packages, one file each.
+- [mastra](./references/mastra.md), [cloudflare-agents](./references/cloudflare-agents.md), [claude-managed-agents](./references/claude-managed-agents.md), [agent-sdks](./references/agent-sdks.md): agent frameworks that use one of the runtimes above.
+- [tanstack](./references/tanstack.md): any web app that is not Next.js.
+- [desktop](./references/desktop.md): Electron, Tauri and VS Code.
+- [providers](./references/providers.md): another model provider, a gateway, a local model, or a ChatGPT plan for development.
+- [devtools](./references/devtools.md): look at runtime state and events in the browser.
 
-## Related Skills
+## Related skills
 
-- [elements](../elements/SKILL.md) -- install and customize the styled Thread, ThreadList, and 120+ catalog components via `add`
-- [primitives](../primitives/SKILL.md) -- unstyled building blocks when composing your own UI instead of `elements`
-- [runtime](../runtime/SKILL.md) -- the chosen runtime's hooks, adapters, events, and capabilities in depth
-- [update](../update/SKILL.md) -- version detection, the full migration map, and the codemod list behind `upgrade`
-- [react-native](../react-native/SKILL.md) -- Expo / React Native specifics once scaffolded with `--native`
-- [ink](../ink/SKILL.md) -- React Ink terminal specifics once scaffolded with `--ink`
-- [cloud](../cloud/SKILL.md) -- AssistantCloud persistence behind the `cloud` and `cloud-clerk` templates
-- [tools](../tools/SKILL.md) -- defining tools once a runtime is wired up
+- [elements](../elements/SKILL.md): restyle the thread and add the rest of the catalog.
+- [tools](../tools/SKILL.md): define tools, tool UI and approvals once the chat runs.
+- [cloud](../cloud/SKILL.md): persistence, auth and the thread list on Assistant Cloud.
+- [runtime](../runtime/SKILL.md): read and drive the runtime from your own components.

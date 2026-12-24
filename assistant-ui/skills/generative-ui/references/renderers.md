@@ -1,350 +1,246 @@
-# Generative UI Renderers
+# Renderers outside the tool path
 
-`MessagePrimitive.GenerativeUI` renders UI a backend describes directly, as a `generative-ui` message part, against a consumer-provided component allowlist. Everything else here converts a `present`-shaped tree to a target outside the browser: `@assistant-ui/generative-ui/slack` to Block Kit, `/teams` to an Adaptive Card. Both subpaths are React-free, so a server action, queue worker, or webhook handler imports them without pulling React into the bundle.
+Two cases where the UI is not drawn from a model tool call in the browser: your backend emits the tree as a message part, or the tree goes to Slack or Microsoft Teams. The converters are free of React, so a queue worker or webhook handler can import them.
 
 ## Contents
 
-- [MessagePrimitive.GenerativeUI](#messageprimitivegenerativeui)
-- [Spec shape differences](#spec-shape-differences)
+- [Two tree shapes](#two-tree-shapes)
+- [Backend-emitted parts](#backend-emitted-parts)
 - [Slack](#slack)
 - [Microsoft Teams](#microsoft-teams)
+- [Component mapping](#component-mapping)
+- [Required fields and limits by platform](#required-fields-and-limits-by-platform)
 
-## MessagePrimitive.GenerativeUI
+## Two tree shapes
 
-Use this when a **backend** already emits `generative-ui` message parts, rather than a model calling the `present` tool. The agent emits a part containing a tree of components by name; assistant-ui resolves each name against your allowlist and renders it. All exports live in `@assistant-ui/react`.
+| | Vocabulary tree | `generative-ui` part |
+| --- | --- | --- |
+| Node | `{ "$type": "Card", "title": "Hi", "children": [] }` | `{ "component": "Card", "props": { "title": "Hi" }, "children": [] }` |
+| Produced by | `present` calls, `specToUISpec`, the A2UI converter, your code | Your backend |
+| Rendered by | `JSONGenerativeUI`, `toSlackBlocks`, `toAdaptiveCard` | `MessagePrimitive.GenerativeUI` with your allowlist |
 
-```tsx
+Both packages export a type named `GenerativeUINode`. The one in `@assistant-ui/react` is the part's node; for a vocabulary tree built in code, import `UINode` from `@assistant-ui/generative-ui`.
+
+A spec from spec mode becomes a vocabulary tree with `specToUISpec(spec, { state })` from `@assistant-ui/generative-ui/spec/tree`. It resolves conditions, repeats, and expressions for one state, and turns params that read a bound control into `$field` references. `state` defaults to `spec.state`.
+
+## Backend-emitted parts
+
+Use this when your own agent already emits `{ type: "generative-ui", spec: { root } }` parts, for example through `useExternalStoreRuntime`. The stock `Thread` returns nothing for that part type, so give it a renderer of your own:
+
+```tsx title="components/generative-ui-part.tsx"
+"use client";
+
+import type { ReactNode } from "react";
+import { MessagePrimitive } from "@assistant-ui/react";
+
+const Card = ({
+  title,
+  children,
+}: {
+  title?: string;
+  children?: ReactNode;
+}) => (
+  <section className="rounded-xl border p-4">
+    <h3 className="font-semibold">{title}</h3>
+    {children}
+  </section>
+);
+
+const Stat = ({ label, value }: { label?: string; value?: string }) => (
+  <p>
+    {label}: <strong>{value}</strong>
+  </p>
+);
+
+const components = { Card, Stat };
+
+const Unknown = ({ component }: { component: string }) => (
+  <code>unknown component: {component}</code>
+);
+
+export const GenerativeUIPart = () => (
+  <MessagePrimitive.GenerativeUI components={components} Fallback={Unknown} />
+);
+```
+
+Then add a case to the `MessagePrimitive.GroupedParts` switch of `AssistantMessage` in `components/assistant-ui/elements/thread.aui.tsx`:
+
+```text
+case "generative-ui":
+  return <GenerativeUIPart />;
+```
+
+- The allowlist limits which components render, not their props. Every prop comes from the agent, so never pass one to `dangerouslySetInnerHTML`, and check `href` and `src` values.
+- An unknown name throws `GenerativeUIRenderError` while rendering. Pass `Fallback`, or wrap the part in an error boundary.
+- A part whose `spec` grows renders progressively. Nesting past 64 levels is dropped.
+- `useChatRuntime` turns tool results into `tool-call` parts and never emits a `generative-ui` part. To draw a tree returned by one of your server tools, validate `part.result` in the `tool-call` case and pass it as `<MessagePrimitive.GenerativeUI spec={spec} components={components} />`. It appears when the tool finishes, not while it runs.
+- `GenerativeUIRender`, with the same props plus a required `spec`, renders a tree outside a message.
+
+## Slack
+
+```ts title="lib/notify-slack.ts"
+import { WebClient } from "@slack/web-api";
+import { toSlackBlocks } from "@assistant-ui/generative-ui/slack";
+
+const slack = new WebClient(process.env["SLACK_BOT_TOKEN"]);
+
+export async function askForApproval(channel: string, orderId: string) {
+  const { blocks, warnings } = toSlackBlocks({
+    $type: "Card",
+    title: `Order #${orderId}`,
+    children: [{ $type: "Text", value: "Ready to ship." }],
+    confirm: {
+      label: "Approve",
+      $action: { type: "approve_order", orderId },
+    },
+  });
+  for (const warning of warnings)
+    console.warn(warning.component, warning.detail);
+  await slack.chat.postMessage({ channel, blocks, text: `Order #${orderId}` });
+}
+```
+
+`toSlackBlocks(node, { surface: "modal" })` targets a modal, which allows 100 blocks instead of 50 and the native `alert` block. Conversion never throws. Each loss is a warning with a `code` of `clamped`, `dropped`, or `fallback`; styling props such as `gap` and `variant` are dropped silently.
+
+Slack posts clicks to your interactivity URL. Verify the signature, answer within three seconds, and do the work afterwards:
+
+```ts title="app/api/slack/interactions/route.ts"
+import { createHmac, timingSafeEqual } from "node:crypto";
+import { after } from "next/server";
+import { decodeBlockAction } from "@assistant-ui/generative-ui/slack";
+import { approveOrder } from "@/lib/orders";
+
+function isFromSlack(req: Request, body: string) {
+  const timestamp = req.headers.get("x-slack-request-timestamp") ?? "";
+  if (!(Math.abs(Date.now() / 1000 - Number(timestamp)) < 300)) return false;
+  const expected = `v0=${createHmac(
+    "sha256",
+    process.env["SLACK_SIGNING_SECRET"]!,
+  )
+    .update(`v0:${timestamp}:${body}`)
+    .digest("hex")}`;
+  const given = req.headers.get("x-slack-signature") ?? "";
+  return (
+    given.length === expected.length &&
+    timingSafeEqual(Buffer.from(given), Buffer.from(expected))
+  );
+}
+
+export async function POST(req: Request) {
+  const body = await req.text();
+  if (!isFromSlack(req, body)) return new Response(null, { status: 401 });
+
+  const payload = JSON.parse(new URLSearchParams(body).get("payload") ?? "{}");
+  const action = decodeBlockAction(
+    payload.actions?.[0],
+    payload.state?.values ?? payload.view?.state?.values,
+  );
+  if (action?.type === "approve_order") {
+    after(() => approveOrder(String(action["orderId"])));
+  }
+  return new Response(null, { status: 200 });
+}
+```
+
+- `decodeBlockAction` returns `undefined` for anything it cannot read. Pass the state values, or `$field` references fall back.
+- **Only buttons carry a payload.** A control's `$action` arrives with its `type` and `$input` alone, so put ids on a button and read the controls with `$field`.
+- `$input` is one value, not an object: a string for selects, radios, and text, an array for checkboxes, a number for a slider.
+- Give every `Input` and `Slider` a `label`. Slack requires one, so without it the placeholder or the name shows instead.
+- A button payload over 2,000 characters is dropped whole. Send an id and look the rest up.
+- `fromSlackBlocks(blocks)` returns `{ nodes, warnings }`. It loses control names and turns every context line into a `Caption`.
+
+## Microsoft Teams
+
+```ts title="lib/teams.ts"
+import type { TurnContext } from "botbuilder";
 import {
-  MessagePrimitive,
-  GenerativeUIRenderError,
-  type GenerativeUISpec,
-  type GenerativeUINode,
-  type GenerativeUIMessagePart,
-  type GenerativeUIComponentRegistry,
-} from "@assistant-ui/react";
-```
+  decodeSubmitData,
+  toTeamsAttachments,
+} from "@assistant-ui/generative-ui/teams";
+import type { UINode } from "@assistant-ui/generative-ui";
+import { approveOrder } from "./orders";
 
-### Spec format
+export async function sendTree(context: TurnContext, tree: UINode) {
+  const { attachments, attachmentLayout } = toTeamsAttachments(tree);
+  await context.sendActivity({
+    attachments,
+    ...(attachmentLayout ? { attachmentLayout } : {}),
+  });
+}
 
-```ts
-type GenerativeUINode =
-  | string
-  | {
-      readonly component: string; // resolved against the allowlist
-      readonly props?: Record<string, unknown>;
-      readonly children?: readonly GenerativeUINode[];
-      readonly key?: string; // optional stable React key
-    };
-
-type GenerativeUISpec = {
-  readonly root: GenerativeUINode | readonly GenerativeUINode[];
-};
-
-type GenerativeUIMessagePart = {
-  readonly type: "generative-ui";
-  readonly spec: GenerativeUISpec;
-  readonly id?: string;
-  readonly parentId?: string;
-};
-```
-
-A native part from ExternalStore or a manual message:
-
-```json
-{
-  "type": "generative-ui",
-  "spec": {
-    "root": {
-      "component": "Card",
-      "props": { "title": "Welcome" },
-      "children": [{ "component": "Button", "props": { "label": "Get started" } }]
-    }
+export async function onSubmit(context: TurnContext) {
+  const action = decodeSubmitData(context.activity.value);
+  if (action?.type === "approve_order") {
+    await approveOrder(String(action["orderId"]));
   }
 }
 ```
 
-`GenerativeUIComponentRegistry` (the allowlist) is `Record<string, ComponentType<any>>`; define each component to accept only the primitive, display-oriented props the agent is allowed to pass.
-
-### Opt-in wiring
-
-The stock `Thread` switch returns `null` for a `generative-ui` part, so add one of these in your own assistant message renderer.
-
-Pass the allowlist to `MessagePrimitive.Parts` and let it read the part from context:
-
-```tsx
-<MessagePrimitive.Parts
-  components={{
-    generativeUI: { components: componentsAllowlist, Fallback: UnknownComponentFallback },
-  }}
-/>
-```
-
-Handling a `MessagePrimitive.GroupedParts` case directly reads the same way:
-
-```tsx
-case "generative-ui":
-  return (
-    <MessagePrimitive.GenerativeUI
-      components={componentsAllowlist}
-      Fallback={UnknownComponentFallback}
-    />
-  );
-```
-
-`useChatRuntime` maps tool results to `tool-call` parts, not native `generative-ui` parts, so bridge with a dedicated tool result instead:
-
-```tsx
-case "tool-call":
-  if (part.toolName === "render_gui") {
-    const spec = parseRenderGuiResult(part.result); // your zod safeParse of { spec }
-    if (spec) {
-      return (
-        <MessagePrimitive.GenerativeUI
-          spec={spec}
-          components={componentsAllowlist}
-          Fallback={UnknownComponentFallback}
-        />
-      );
-    }
-  }
-  return part.toolUI ?? <ToolFallback {...part} />;
-```
-
-Exclude `render_gui` from tool-group chrome in `groupBy` on this path (return `[]` for that tool name), and define the server tool with the AI SDK `tool` helper, returning `{ spec: input.spec }` from `execute`. The spec arrives only at tool completion, not incrementally, so this bridge does not stream.
-
-### Streaming
-
-A native `generative-ui` part whose `spec` updates incrementally (for example over ExternalStore) renders progressively as nodes and props arrive. The AI SDK `render_gui` bridge above does not: it returns the full spec at tool completion.
-
-### Error handling and security
-
-An unrecognized `component` name throws `GenerativeUIRenderError` (a typed `componentName` field), unless you pass `Fallback`:
-
-```tsx
-const UnknownComponentFallback = ({ component }: { component: string }) => (
-  <span className="rounded bg-muted px-1.5 py-0.5 font-mono text-xs">
-    unknown component: {component}
-  </span>
-);
-```
-
-The allowlist bounds **which** components render, with no `eval` and no dynamic import; it does not constrain the `props` they receive. Treat every allowlisted component as receiving untrusted input: never forward agent-supplied props into `dangerouslySetInnerHTML`, and validate or reject `href`/`src` values such as `javascript:` URLs.
-
-## Spec shape differences
-
-`present` and `MessagePrimitive.GenerativeUI` both render a JSON component tree, but their tree types describe different shapes:
-
-| | `present` (`@assistant-ui/generative-ui/react`) | Primitive (`@assistant-ui/react`) |
-|---|---|---|
-| Discriminator | `$type` (flat, sits alongside props) | `component` (nested inside the node) |
-| Props | Every other key on the node itself | A separate `props` object |
-| Producer | The model, calling the `present` tool | Your backend, emitting a `generative-ui` part |
-| Converters | Slack and Teams accept this shape; A2UI produces it | None |
-
-Import `GenerativeUINode` from `@assistant-ui/generative-ui/react` for the React renderer, or `UINode` from the React-free `@assistant-ui/generative-ui` root for converter input. The primitive has its own `GenerativeUINode` in `@assistant-ui/react`. A tree built for `present` is what the Slack and Teams converters below accept and what the A2UI converter in [a2ui-openui.md](./a2ui-openui.md) produces; a primitive-shaped tree has no converter.
-
-## Slack
-
-`toSlackBlocks(node, options?)` converts a `present`-shaped (`$type`) tree into [Block Kit](https://docs.slack.dev/reference/block-kit/blocks) JSON.
-
-```ts
-import { WebClient } from "@slack/web-api";
-import { toSlackBlocks } from "@assistant-ui/generative-ui/slack";
-
-const slack = new WebClient(process.env.SLACK_BOT_TOKEN);
-
-const { blocks, warnings } = toSlackBlocks({
-  $type: "Card",
-  title: "Order #48213",
-  children: [{ $type: "Text", value: "Shipped, arriving Thursday." }],
-});
-
-await slack.chat.postMessage({ channel: "#orders", blocks });
-```
-
-It returns `{ blocks, warnings }` and never throws: an input it cannot convert at all comes back as empty `blocks` plus one warning. Pass `{ surface: "modal" }` to target a modal instead of a message, which changes the block budget and unlocks the native `alert` block.
-
-### Warnings
-
-Every downgrade is reported instead of thrown, so one unsupported node never costs the whole message:
-
-```ts
-type SlackConversionWarning = {
-  code: "clamped" | "dropped" | "fallback";
-  component: string; // the IR component name, or "Root" for whole-payload issues
-  detail: string;
-};
-```
-
-`clamped` truncated content to fit a limit, `dropped` discarded a node or a prop (sometimes leaving a placeholder note, for example a `Chart` becomes an omission note), `fallback` rendered through a different construct than requested.
-
-### Component mapping
-
-| Component | Slack output | Fidelity |
-|---|---|---|
-| `Header` | `header` block | Only `text` survives |
-| `Text` | `section` block, `mrkdwn` | Only `value` survives; size/weight/color dropped |
-| `Markdown` | `markdown` block | Downgrades to `section` past the markdown budget |
-| `Caption`, `Badge` | `context` block | Both become the same output and cannot be told apart on read-back |
-| `Image` | `image` block | Only `src`/`alt` survive |
-| `Divider` | `divider` block | |
-| `Fact` | Merged into one `section`'s `fields` | Every 10 fields start a new section |
-| `Table` | `data_table` block | Rows padded to a uniform width |
-| `Card` | Native `card` block, or a header plus inline blocks | See [Cards](#cards-on-slack) |
-| `Carousel` | `carousel` block of `card` elements | An over-full card reshapes to title/body text |
-| `Alert` | Native `alert` block on a modal only; `context` + `section` on a message | |
-| `ListView` | One `section` per item, `divider` between | |
-| `ListViewItem` | `section` plus an "Open" button when it carries an action | |
-| `Button` | `button` in an `actions` block | Only `primary`/`danger` styles survive |
-| `Select` | `static_select` | |
-| `RadioGroup` | `radio_buttons` | |
-| `Checkbox` | `checkboxes` with one option | |
-| `DatePicker` | `datepicker` | Non-`YYYY-MM-DD` values dropped |
-| `Input` | Own `input` block | Not grouped into `actions` |
-| `Form` | Children inline, then a "Submit" button | Slack has no form container |
-| `Row` | One `context` block when every child is `Badge`/`Caption`, else flattened | |
-| `Col`, `Box` | Flattened into the sibling block stream | |
-| `Chart` | Note block | Always warns |
-| `Spacer`, `Icon` | Dropped | No Slack equivalent |
-
-`Card`'s `asForm` and `Button`'s `submit` both convert to the same plain `button` element carrying the node's `$action`, since Slack has no client-side form model.
-
-### Cards on Slack
-
-A `Card` takes the native `card` block only when its children fit that block's fixed fields (`hero_image`, `title`, `body`, `subtext`, up to three action buttons), filled from the first `Image`, the first `Text`/`Markdown`, and the first `Caption`. Anything else, including a second image or a loose `Button`, falls back to a header plus inline children plus an actions block. A card with none of an image, title, body, or actions is dropped. Inside a `Carousel` the fallback is unavailable, so an over-full card reshapes to title and body text instead.
-
-### Limits
-
-| Budget | Value | Behavior when exceeded |
-|---|---|---|
-| Blocks per message | 50 (100 in a modal) | Extra dropped, noted |
-| Section text | 3000 characters | Truncated |
-| Button label | 75 characters | Truncated |
-| Button action payload | 2000 characters | Dropped entirely, not truncated |
-| Carousel cards | 10 | Truncated |
-| Table | 200 rows, 20 columns | Truncated |
-
-Traversal is bounded too: 200 children per level, 5000 nodes per call, 32 levels of nesting, since the tree arrives from a model.
-
-### Actions
-
-Outbound, `$action.type` becomes the element's `action_id` and the remaining keys are JSON-serialized into its `value`. Only buttons carry `value`; `Select`, `Input`, `DatePicker`, `Checkbox`, and `RadioGroup` emit `action_id` alone, so keep those controls' actions to a bare `type`.
-
-Inbound, Slack posts a [`block_actions` payload](https://docs.slack.dev/reference/interaction-payloads/block_actions-payload) to your request URL. `decodeBlockAction` rebuilds the action, with the user's selection under `$input`:
-
-```ts
-import { decodeBlockAction } from "@assistant-ui/generative-ui/slack";
-
-const action = decodeBlockAction(payload.actions[0]);
-// { type: "approve_order", orderId: "48213", $input: "…" }
-```
-
-It returns `undefined` for anything without a usable `action_id` and never throws. `fromSlackBlocks(blocks)` is the inverse of `toSlackBlocks`, returning `{ nodes, warnings }`; the round trip is faithful on plain building blocks and documented-lossy elsewhere (a context block always decodes as `Caption`, for example).
-
-### Before interactions work
-
-Posting a tree needs only a bot token with `chat:write`. Buttons additionally need, on the Slack app side: interactivity enabled with a request URL, an HTTP 200 acknowledgement within 3 seconds (use `response_url` for up to five follow-up posts within 30 minutes), and request signature verification with your signing secret. Routing the decoded action to your handler stays your application's job.
-
-## Microsoft Teams
-
-`toAdaptiveCard(node)` converts a `present`-shaped tree into an [Adaptive Card](https://adaptivecards.io/explorer/); `toTeamsAttachments(node)` wraps the same conversion in the bot-framework attachment envelope, which is the form a carousel needs.
-
-```ts
-import { toAdaptiveCard } from "@assistant-ui/generative-ui/teams";
-
-const { card, warnings } = toAdaptiveCard({
-  $type: "Card",
-  title: "Order #48213",
-  children: [{ $type: "Text", value: "Shipped, arriving Thursday." }],
-});
-
-await context.sendActivity({
-  attachments: [{ contentType: "application/vnd.microsoft.card.adaptive", content: card }],
-});
-```
-
-Both return their result plus `warnings` and never throw. Cards are stamped at Adaptive Cards schema 1.5, which Teams desktop supports; Teams mobile caps at 1.2, so a card using a 1.5-only element such as `Table` may not render there.
-
-### Warnings
-
-```ts
-type TeamsConversionWarning = {
-  code: "clamped" | "dropped" | "fallback" | "advisory";
-  component: string;
-  detail: string;
-};
-```
-
-`advisory` is unique to Teams: nothing was changed, but the result may still render poorly or be refused, for example a `Row` past three columns or a card over the byte budget.
-
-### Component mapping
-
-| Component | Adaptive Card output | Fidelity |
-|---|---|---|
-| `Header` | `TextBlock`, heading style | Always emits `large` |
-| `Text` | `TextBlock` | Six sizes collapse to five; `emphasis` color is dropped |
-| `Markdown` | `TextBlock`, passed through verbatim | Teams renders a markdown subset |
-| `Caption`, `Badge` | Small subtle `TextBlock` | Both become the same output |
-| `Image` | `Image` | `round` dropped silently |
-| `Fact` | `FactSet` | Consecutive facts merge |
-| `Table` | Native `Table` (schema 1.5) | Will not render on Teams mobile |
-| `Card` | `Container`, title as leading heading | Footer buttons become an `ActionSet` beside it, not inside |
-| `Alert` | `Container` with a semantic style | Title and description become two text blocks |
-| `Carousel` | Multiple attachments via `toTeamsAttachments` | Only meaningful at the root; see [Carousels](#carousels-on-teams) |
-| `ListView` / `ListViewItem` | One `Container` per item | Never reserves an input id |
-| `Button` | `Action.Submit` in an `ActionSet` | Consecutive buttons merge; `buttonStyle` dropped, Teams ignores it |
-| `Select` | `Input.ChoiceSet`, compact | |
-| `RadioGroup` | `Input.ChoiceSet`, expanded | |
-| `Checkbox` | `Input.Toggle` | Value is the string `"true"`/`"false"` |
-| `Input` | `Input.Text` | |
-| `DatePicker` | `Input.Date` | Non-`YYYY-MM-DD` dropped silently |
-| `Form` | Children inline, then a "Submit" `ActionSet` | Every input on the card submits together |
-| `Row` | `ColumnSet`, one column per child | Past three columns you get an `advisory` warning, but nothing is dropped |
-| `Col`, `Box` | `Container` | Indistinguishable |
-| `Divider`, `Spacer` | Nothing; set `separator`/`spacing` on the next element | See [Layout differences](#layout-differences-on-teams) |
-| `Chart` | Subtle note | Always warns |
-| `Icon` | Dropped | |
-
-`Card`'s `asForm` and `Button`'s `submit` both convert to the same `Action.Submit`, since every input on an Adaptive Card submits together regardless.
-
-### Layout differences on Teams
-
-A `Divider` emits nothing and sets `separator: true` on the next element that does emit; a `Spacer` emits nothing and sets `spacing: "large"` on the next one. A component that emits nothing (an `Icon`) does not consume a pending mark. Either one with nothing after it disappears entirely, so a trailing separator you would see on Slack is simply absent on Teams.
-
-### Inputs on Teams
-
-Each control's submit `id` comes from its `name` prop, falling back to a per-type default; `Checkbox` falls back to its `label` first. Two controls sharing a name collide, so the converter renames the later one and warns. There is no change event: a standalone control carrying `$action` gets its own companion "Submit" `ActionSet`, with a `fallback` warning. Put `$action` on a `Form` or a `Card` footer and leave controls actionless for one submit per card.
-
-### Carousels on Teams
-
-A carousel only works through `toTeamsAttachments`; anywhere other than the root, a `Carousel` falls back to its cards rendered in sequence, with a `fallback` warning.
-
-```ts
-const { attachments, attachmentLayout } = toTeamsAttachments(tree);
-await context.sendActivity({ attachments, attachmentLayout });
-```
-
-A root-level `Carousel` yields one attachment per `Card` child, `attachmentLayout: "carousel"`, capped at 10.
-
-### Limits
-
-| Budget | Value | Behavior when exceeded |
-|---|---|---|
-| Carousel attachments | 10 | Truncated |
-| Table | 100 rows, 20 columns | Truncated |
-| Choice options | 100 | Truncated |
-| Primary actions | 6 | Later actions move to secondary mode |
-| Payload size | 80,000 serialized bytes | Warned, never truncated |
-
-### Actions
-
-Outbound, `$action` rides inside the submit payload's reserved `aui` key, so it never collides with input values and is not string-serialized the way Slack's button `value` is. Inbound, a bot receives the merged object as `activity.value`:
-
-```ts
-import { decodeSubmitData } from "@assistant-ui/generative-ui/teams";
-
-const action = decodeSubmitData(context.activity.value);
-// { type: "approve_order", orderId: "48213", $input: { quantity: "2" } }
-```
-
-`$input` here is an object keyed by input id, unlike Slack's bare-value `$input`. `decodeSubmitData` returns `undefined` for a payload without a well-formed `aui` envelope and never throws.
+`toAdaptiveCard(node)` returns the bare `card` when you build the attachment yourself. Warnings add a fourth code, `advisory`, for output that is unchanged but may render poorly.
+
+- **Every input on a card submits together**, keyed by `name`, so `$input` is always an object. Name every control, or it falls back to a generic key such as `input`.
+- There is no change event. A control with its own `$action` gets an extra Submit button, so put the action on a `Form`, an `asForm` `Card`, or a card footer.
+- A `Checkbox` arrives as `"true"` or `"false"`, and a `CheckboxGroup` as values joined by commas.
+- A `Carousel` works only at the root, through `toTeamsAttachments`.
+- Cards use Adaptive Cards 1.5. Teams on mobile supports 1.2, where a `Table` may not render.
+
+## Component mapping
+
+| Component | Slack | Teams |
+| --- | --- | --- |
+| `Header` | `header` block | Large bold `TextBlock` |
+| `Text` | `section`; size, weight, and color are lost | `TextBlock` with nearest size and weight |
+| `Caption`, `Badge` | `context` line | Small subtle `TextBlock` |
+| `Markdown` | `markdown` block | `TextBlock`; Teams renders a subset, without headings, tables, or images |
+| `Image` | `image` block | `Image`; a pixel `size` is dropped |
+| `Divider` | `divider` block | A separator on the next element |
+| `Spacer` | Nothing | Extra spacing on the next element |
+| `Diagram` | Mermaid source in a code block | Mermaid source in monospace |
+| `Map` | One linked line per place | One linked line per place |
+| `Fact` | Merged into `section` fields | Merged into one `FactSet` |
+| `Table` | `data_table` block | `Table` |
+| `Chart` | "Chart omitted" note | "Chart omitted" note |
+| `Citation` | Linked title, snippet, and source | The same, in a `Container` |
+| `Alert` | `alert` block in a modal, otherwise an emoji title and text | Colored `Container` |
+| `Icon` | Nothing | Nothing |
+| `Card` | `card` block when it holds only an image, a text, a caption, and `confirm` or `cancel`; otherwise a header and its children inline | `Container`, with footer buttons beside it |
+| `Carousel` | `carousel` block; a card with more than that is reduced to title and text | One attachment per card |
+| `Col`, `Box` | Children inline | `Container` |
+| `Row` | One `context` line when all children are `Badge` or `Caption`, otherwise children inline | `ColumnSet`; more than three columns warns |
+| `Tabs` | Every panel in order under its label | Every panel in order under its label |
+| `ListView`, `ListViewItem` | One `section` per item, with an Open button when it has an action | One `Container` per item, clickable when it has an action |
+| `Steps`, `Timeline` | One `section` per entry | Text blocks per entry |
+| `Form` | Children, then a Submit button | Children, then a Submit button |
+| `Button` | `button`; only `primary` and `danger` styles | `Action.Submit`, unstyled |
+| `Input` | `input` block; a password field becomes a note | `Input.Text`, passwords included |
+| `Select` | `static_select` | Compact `Input.ChoiceSet` |
+| `RadioGroup` | `radio_buttons` | Expanded `Input.ChoiceSet` |
+| `CheckboxGroup` | `checkboxes` | Multi-select `Input.ChoiceSet` |
+| `Checkbox` | `checkboxes` with one option | `Input.Toggle` |
+| `Slider` | `number_input` | `Input.Number` |
+| `DatePicker` | Date, time, or datetime picker; a datetime without an offset becomes two pickers | `Input.Date`, `Input.Time`, or both |
+
+## Required fields and limits by platform
+
+| Constraint | Web and Vue | Slack | Teams |
+| --- | --- | --- | --- |
+| `required` on `Input` | Browser validation | Enforced. An `Input` without `required: false` is also required | Enforced |
+| `required` on other controls | Browser validation | Dropped with a warning | Enforced |
+| `minLength` | Browser validation | Enforced | Dropped with a warning |
+| `maxLength` | Browser validation | Enforced | Enforced |
+| `min`, `max` on a number `Input` | Browser validation | Dropped with a warning | Dropped with a warning |
+| `min`, `max` on a `DatePicker` | Browser validation | Dropped with a warning | Enforced; in `datetime` mode on the date only |
+| `min`, `max` on a `Slider` | Enforced | Enforced | Enforced |
+
+React Native blocks an invalid submission itself.
+
+| Limit | Slack | Teams |
+| --- | --- | --- |
+| Message size | 50 blocks, 100 in a modal | 80,000 bytes, warned and never cut |
+| Text | 3,000 characters per section | None applied |
+| Buttons | 25 per actions block, labels of 75 characters | 6 primary, later ones move to the overflow menu |
+| Options | 100 in a select, 10 radios or checkboxes | 100 |
+| Table | 200 rows, 20 columns | 100 rows, 20 columns |
+| Carousel | 10 cards | 10 cards |
+
+Each converter stops at 200 children per level, 5,000 nodes, and 32 levels. More detail per component is in the docs for [Slack](https://www.assistant-ui.com/docs/tools/generative-ui-slack) and [Teams](https://www.assistant-ui.com/docs/tools/generative-ui-teams), including updating one message while a spec streams.

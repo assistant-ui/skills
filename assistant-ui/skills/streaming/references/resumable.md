@@ -1,145 +1,277 @@
-# Resumable Streams
+# Resumable streams
 
-Persist an in-flight LLM response on the server so the client can reload, drop its connection, or open a new tab and pick up the same stream. This is assistant-ui's own `assistant-stream/resumable` subpackage, unrelated to Vercel's `resumable-stream` package.
+`assistant-stream/resumable` keeps an answer running when the browser reloads or loses its connection. The first request becomes the producer: its bytes go to a store, and the response is read back from that store. A later request replays every stored byte from the beginning and then follows the producer to the end. It works on encoded bytes, so any format can be resumed.
 
-## Contents
+Contents: [Server](#server) | [Client](#client) | [Stop](#stop) | [Several threads](#several-threads) | [Who may resume](#who-may-resume) | [Stores](#stores) | [Deployment](#deployment) | [Context methods and errors](#context-methods-and-errors) | [Other runtimes](#other-runtimes) | [Your own store](#your-own-store) | [Gotchas](#gotchas)
 
-[How it works](#how-it-works) | [Server: the context](#server-the-context) | [Server: routes](#server-routes) | [Context API](#context-api) | [Client: AssistantChatTransport](#client-assistantchattransport) | [Multiple threads](#multiple-threads) | [Helpers for AssistantStreamController callbacks](#helpers-for-assistantstreamcontroller-callbacks) | [Stores](#stores) | [Custom ResumableStreamStore](#custom-resumablestreamstore) | [Production notes](#production-notes) | [Exports](#exports)
+To start from generated files, `npx assistant-ui@latest add ai-sdk-backend-resumable` adds both routes with an in-memory store, and `npx assistant-ui@latest create my-app --example with-resumable-stream` creates a full app.
 
-## How it works
+## Server
 
-Persistence happens at the byte level after encoding, so it works with any encoder `assistant-stream` ships (AI SDK UI message stream, Data Stream, Assistant Transport SSE) or any custom one. The first request for a `streamId` becomes the producer and writes encoded bytes to a store while the LLM call is in flight; reconnects become consumers that replay the persisted bytes plus any new ones until the producer finalizes. If your responses are short and reload survival does not matter, plain `streamText().toUIMessageStreamResponse()` is enough and you can skip this package.
+One context per process, kept on `globalThis` so that both routes and a hot reload share it:
 
-## Server: the context
-
-Construct a `ResumableStreamContext` once per process and reuse it across requests; it is the seam between route handlers and the storage backend.
-
-```ts title="/lib/resumable-context.ts"
+```ts title="lib/resumable-context.ts"
 import {
   createInMemoryResumableStreamStore,
   createResumableStreamContext,
+  type ResumableStreamContext,
+  type ResumableStreamStore,
 } from "assistant-stream/resumable";
+import { after } from "next/server";
 
-const store = createInMemoryResumableStreamStore();
-export const resumableContext = createResumableStreamContext({ store });
+async function createStore(): Promise<ResumableStreamStore> {
+  const url = process.env["REDIS_URL"];
+  if (!url) return createInMemoryResumableStreamStore();
+
+  const { createClient } = await import("redis");
+  const { createRedisResumableStreamStore } =
+    await import("assistant-stream/resumable/redis");
+  const client = createClient({ url });
+  client.on("error", (error) => console.error("redis", error));
+  await client.connect();
+  return createRedisResumableStreamStore(client);
+}
+
+const slot = globalThis as typeof globalThis & {
+  resumableContext?: Promise<ResumableStreamContext> | undefined;
+};
+
+export function getResumableContext(): Promise<ResumableStreamContext> {
+  slot.resumableContext ??= createStore().then(
+    (store) =>
+      createResumableStreamContext({
+        store,
+        waitUntil: (promise) => after(promise),
+      }),
+    (error: unknown) => {
+      slot.resumableContext = undefined;
+      throw error;
+    },
+  );
+  return slot.resumableContext;
+}
 ```
 
-`ResumableStreamContextOptions`: `store` (required), `ttlMs` (per-deployment override), `waitUntil` (pass `after` from `next/server`, or `ctx.waitUntil` on Cloudflare Workers, so the producer task survives past the response on serverless), and the observability hooks `onAcquire(streamId, role)`, `onAppend(streamId, byteLength)`, `onFinalize(streamId, status, error?)`, `onError(streamId, error)`. Hook exceptions and rejected promises are reported through `console.error` without affecting stream output; keep `onAcquire` cheap since it runs on the request path for producers and consumers alike, while the rest run on the producer's hot path.
+The chat route gives each answer a new id and returns it in a header:
 
-## Server: routes
-
-Wrap the response body in `ctx.run(streamId, makeStream)`; the first caller for `streamId` becomes the producer (the callback runs), later callers and reconnects become consumers.
-
-```ts title="/app/api/chat/route.ts"
+```ts title="app/api/chat/route.ts"
 import { openai } from "@ai-sdk/openai";
-import { streamText, convertToModelMessages } from "ai";
+import { frontendTools } from "@assistant-ui/ai-sdk";
+import {
+  convertToModelMessages,
+  createUIMessageStreamResponse,
+  isStepCount,
+  streamText,
+  toUIMessageStream,
+  UI_MESSAGE_STREAM_HEADERS,
+} from "ai";
 import { RESUMABLE_STREAM_ID_HEADER } from "assistant-stream/resumable";
-import { resumableContext } from "@/lib/resumable-context";
+import { getResumableContext } from "@/lib/resumable-context";
+import { activeRuns } from "@/lib/active-runs";
+
+export const maxDuration = 300;
 
 export async function POST(req: Request) {
-  const { messages } = await req.json();
-  const streamId = crypto.randomUUID();
-
-  const result = streamText({
-    model: openai("gpt-5.6-luna"),
-    messages: await convertToModelMessages(messages),
+  const { messages, system, tools } = await req.json();
+  const aiSDKTools = { ...frontendTools(tools ?? {}) };
+  const modelMessages = await convertToModelMessages(messages, {
+    tools: aiSDKTools,
   });
-  const sourceBody = result.toUIMessageStreamResponse().body!;
 
-  const stream = await resumableContext.run(streamId, () => sourceBody);
+  const streamId = crypto.randomUUID();
+  const abort = new AbortController();
+  activeRuns.set(streamId, abort);
 
-  return new Response(stream, {
+  const context = await getResumableContext();
+  const body = await context.run(streamId, () => {
+    const result = streamText({
+      model: openai("gpt-6-luna"),
+      instructions: system,
+      messages: modelMessages,
+      tools: aiSDKTools,
+      stopWhen: isStepCount(10),
+      abortSignal: abort.signal,
+    });
+    return createUIMessageStreamResponse({
+      stream: toUIMessageStream({
+        stream: result.stream,
+        originalMessages: messages,
+        generateMessageId: () => crypto.randomUUID(),
+        onEnd: () => {
+          activeRuns.delete(streamId);
+        },
+      }),
+    }).body!;
+  });
+
+  return new Response(body, {
     headers: {
-      "Content-Type": "text/event-stream",
+      ...UI_MESSAGE_STREAM_HEADERS,
       [RESUMABLE_STREAM_ID_HEADER]: streamId,
     },
   });
 }
 ```
 
-`RESUMABLE_STREAM_ID_HEADER` is the literal string `"x-resumable-stream-id"`. A separate GET endpoint replays persisted bytes for reconnecting clients:
-
-```ts title="/app/api/chat/resume/[streamId]/route.ts"
+```ts title="app/api/chat/resume/[streamId]/route.ts"
+import { UI_MESSAGE_STREAM_HEADERS } from "ai";
 import { RESUMABLE_STREAM_ID_HEADER } from "assistant-stream/resumable";
-import { resumableContext } from "@/lib/resumable-context";
+import { getResumableContext } from "@/lib/resumable-context";
 
-export async function GET(_req: Request, ctx: { params: Promise<{ streamId: string }> }) {
-  const { streamId } = await ctx.params;
-  const stream = await resumableContext.resume(streamId);
-  if (!stream) {
-    return new Response(JSON.stringify({ error: "stream not found" }), {
-      status: 404,
-      headers: { "Content-Type": "application/json" },
-    });
-  }
-  return new Response(stream, {
-    headers: { "Content-Type": "text/event-stream", [RESUMABLE_STREAM_ID_HEADER]: streamId },
+export const maxDuration = 300;
+
+export async function GET(
+  _req: Request,
+  { params }: { params: Promise<{ streamId: string }> },
+) {
+  const { streamId } = await params;
+  const context = await getResumableContext();
+  const body = await context.resume(streamId);
+  if (!body) return new Response("Stream not found", { status: 404 });
+
+  return new Response(body, {
+    headers: {
+      ...UI_MESSAGE_STREAM_HEADERS,
+      [RESUMABLE_STREAM_ID_HEADER]: streamId,
+    },
   });
 }
 ```
 
-## Context API
+- Do not pass `req.signal` to the model. It fires when the browser goes away, which is the moment the run has to survive.
+- Pass `originalMessages` together with `generateMessageId`. The id becomes part of the stored bytes, so a replay updates the same message instead of adding a second one. With `originalMessages`, a follow-up after a frontend tool keeps the id of the message it continues.
+- Start the model call inside the callback of `run`. It is not called when the stream id already exists. The callback must return a stream, not a promise, so do the asynchronous work before.
 
-| Method | Behavior |
-| --- | --- |
-| `ctx.run(streamId, makeStream)` | First caller is the producer (runs `makeStream`); later callers and reconnects become consumers |
-| `ctx.resume(streamId)` | Returns a replay stream, or `null` if the stream is missing |
-| `ctx.requireResume(streamId)` | Like `resume`, but throws `ResumableStreamError("missing")` instead of returning `null` |
-| `ctx.status(streamId)` | `"streaming" \| "done" \| "error" \| "missing"` |
-| `ctx.delete(streamId)` | Removes all persisted state and terminates active readers |
+## Client
 
-`ResumableStreamError` (from `assistant-stream/resumable`) carries a `code` of `"missing" | "exists" | "finalized" | "invalid-id"`; catch it in the resume route to distinguish "stream gone" from other failures.
+`useChatRuntime` reconnects by itself when its transport has `resumable`:
 
-## Client: AssistantChatTransport
+```ts title="lib/resumable-storage.ts"
+import { createResumableSessionStorage } from "@assistant-ui/ai-sdk";
 
-`@assistant-ui/ai-sdk` ships a `resumable` option on `AssistantChatTransport`. It captures the stream id from the response header, redirects `chat.resumeStream()` reconnects to your resume route, and clears the stored id when the response finishes naturally. `useChatRuntime` fires `chat.resumeStream()` whenever its resumable storage reports a pending id, including one discovered after mount.
+export const resumableStorage = createResumableSessionStorage();
+```
 
-```tsx title="/app/page.tsx"
+```tsx title="app/page.tsx"
 "use client";
 
-import { AssistantRuntimeProvider } from "@assistant-ui/react";
-import {
-  AssistantChatTransport,
-  createResumableSessionStorage,
-  useChatRuntime,
-} from "@assistant-ui/ai-sdk";
 import { useMemo } from "react";
+import { AssistantRuntimeProvider } from "@assistant-ui/react";
+import { AssistantChatTransport, useChatRuntime } from "@assistant-ui/ai-sdk";
 import { Thread } from "@/components/assistant-ui/elements/thread.aui";
-
-const storage = createResumableSessionStorage();
+import { resumableStorage } from "@/lib/resumable-storage";
 
 export default function Page() {
   const transport = useMemo(
     () =>
       new AssistantChatTransport({
         api: "/api/chat",
-        resumable: { storage, resumeApi: (streamId) => `/api/chat/resume/${streamId}` },
+        resumable: {
+          storage: resumableStorage,
+          resumeApi: (streamId) => `/api/chat/resume/${streamId}`,
+        },
       }),
     [],
   );
   const runtime = useChatRuntime({
     transport,
-    onResumeError: (error) => console.error("Could not resume the previous response", error),
+    onResumeError: (error) => console.error("Could not resume", error),
   });
 
   return (
     <AssistantRuntimeProvider runtime={runtime}>
-      <Thread />
+      <main className="h-dvh">
+        <Thread />
+      </main>
     </AssistantRuntimeProvider>
   );
 }
 ```
 
-`AssistantChatResumableOptions`: `storage: ResumableClientStorage`, `resumeApi: string | ((streamId: string) => string)`, and `isFinishEvent?: (chunk: Uint8Array, accumulator: string) => boolean` (overrides the default detector, which scans the SSE body for the AI SDK `"type":"finish"` marker; cancellation never triggers it). `onResumeError` is a `useChatRuntime` option, called when a stored stream id exists but the reconnect attempt fails; assistant-ui clears the failed id afterward unless a newer one has already replaced it.
+The transport stores the id from the response header in `sessionStorage`, and removes it when the stream contains the AI SDK `finish` event. When a stored id is found on load, the runtime waits for the history and then calls the resume route once. A 204 or 404 from that route removes the id, and so does any other failure unless `canResume` is set.
 
-`createResumableSessionStorage(options?: { key?: string | (() => string | undefined) })` returns a `ResumableClientStorage` (`getStreamId`, `setStreamId`, `clear`, and an optional `subscribe` for post-mount updates) backed by `window.sessionStorage`. A static `key` namespaces per route; a getter is read lazily on every access so the key can track the active thread's identity, and while it returns `undefined` reads report no pending stream and writes are dropped. Reuse one storage instance per key: separate instances do not share their in-memory ownership cache.
+The reconnect restores the answer, not the conversation. The user's messages come back only if the app also has a [history adapter](../../runtime/references/adapters.md) or a thread list that stores them.
 
-## Multiple threads
+`canResume: true` adds a manual Resume control (`ComposerPrimitive.Resume`) after Stop or a failed reconnect. It is safe only when the server replays the whole message with the same message id, as the routes above do. An id is then kept through errors, so clear it with `storage.clear(threadId)` when your endpoint reports a final failure with another status.
 
-One shared `sessionStorage` key is correct for a single chat surface. Under a thread list runtime (`useRemoteThreadListRuntime`, which `useChatRuntime` wraps) with more than one alive thread, a single shared key gets written and cleared by whichever thread acts last: switching threads mid-response can make the thread you switch to replay another conversation's stream. Scope the key to the thread instead, constructing the transport and storage inside a per-thread runtime hook and deriving the key from that thread's identity:
+## Stop
 
-```tsx
-function ResumableThreadRuntime() {
+Stop in the composer closes the browser's connection. The run goes on, the stored id stays, and a reload picks the answer up again. If Stop should end the run, tell the server and forget the id:
+
+```ts title="lib/active-runs.ts"
+const slot = globalThis as typeof globalThis & {
+  activeRuns?: Map<string, AbortController>;
+};
+
+export const activeRuns = (slot.activeRuns ??= new Map());
+```
+
+```ts title="app/api/chat/stop/[streamId]/route.ts"
+import { activeRuns } from "@/lib/active-runs";
+
+export async function POST(
+  _req: Request,
+  { params }: { params: Promise<{ streamId: string }> },
+) {
+  const { streamId } = await params;
+  activeRuns.get(streamId)?.abort();
+  activeRuns.delete(streamId);
+  return new Response(null, { status: 204 });
+}
+```
+
+```tsx title="components/stop-run.tsx"
+"use client";
+
+import { AuiIf, useAui } from "@assistant-ui/react";
+import { resumableStorage } from "@/lib/resumable-storage";
+
+export function StopRun() {
+  const aui = useAui();
+
+  const stop = () => {
+    const streamId = resumableStorage.getStreamId();
+    aui.thread.cancelRun();
+    if (!streamId) return;
+    resumableStorage.clear();
+    void fetch(`/api/chat/stop/${streamId}`, { method: "POST" });
+  };
+
+  return (
+    <AuiIf condition={(s) => s.thread.isRunning}>
+      <button type="button" onClick={stop}>
+        Stop
+      </button>
+    </AuiIf>
+  );
+}
+```
+
+An aborted AI SDK stream ends with an `abort` event and no `finish`, so the transport does not remove the id for you.
+
+The map works while one process serves the app. With several, send the abort through something they share, such as Redis pub/sub. `context.delete(streamId)` is not a substitute: it ends all readers and removes the bytes, but the AI SDK keeps calling the model.
+
+## Several threads
+
+One storage key is right for one chat. With a thread list, the last thread to write wins, and an answer can resume in the wrong conversation. Create the transport and the storage inside the per-thread runtime hook, with a key taken from the thread:
+
+```tsx title="app/runtime-provider.tsx"
+"use client";
+
+import { useMemo, type ReactNode } from "react";
+import {
+  AssistantRuntimeProvider,
+  useAui,
+  useRemoteThreadListRuntime,
+} from "@assistant-ui/react";
+import {
+  AssistantChatTransport,
+  createResumableSessionStorage,
+  useChatRuntime,
+} from "@assistant-ui/ai-sdk";
+import { threadListAdapter } from "@/lib/thread-list-adapter";
+
+function useThreadRuntime() {
   const aui = useAui();
   const transport = useMemo(
     () =>
@@ -149,7 +281,7 @@ function ResumableThreadRuntime() {
           storage: createResumableSessionStorage({
             key: () => {
               const item = aui.threadListItem.getState();
-              return `aui-resumable-stream-id:${item.remoteId ?? item.id}`;
+              return `resumable-stream:${item.remoteId ?? item.id}`;
             },
           }),
           resumeApi: (streamId) => `/api/chat/resume/${streamId}`,
@@ -159,85 +291,126 @@ function ResumableThreadRuntime() {
   );
   return useChatRuntime({ transport });
 }
+
+export function RuntimeProvider({ children }: { children: ReactNode }) {
+  const runtime = useRemoteThreadListRuntime({
+    adapter: threadListAdapter,
+    runtimeHook: useThreadRuntime,
+  });
+  return (
+    <AssistantRuntimeProvider runtime={runtime}>
+      {children}
+    </AssistantRuntimeProvider>
+  );
+}
 ```
 
-Key by `remoteId ?? id`: a brand-new thread has no `remoteId` yet, but by the time the response header delivers the stream id the getter has resolved to it, and a reload finds the same conversation (and the same stored entry) under that `remoteId`. Keying by the local id alone breaks resume across reloads, since a thread's local id is replaced once the list reloads. Pass `ResumableThreadRuntime` as the `runtimeHook` of `useRemoteThreadListRuntime`; `useChatRuntime` nested that way is a no-op thread list, so only the outer runtime manages the list itself.
+Prefer `remoteId` in the key, because a local id is different after a reload. For Assistant Cloud, get the adapter from `useCloudThreadListAdapter({ cloud })`.
 
-## Helpers for AssistantStreamController callbacks
+## Who may resume
 
-If you produce streams with `createAssistantStream` rather than the AI SDK, two helpers bridge the controller-callback style and any encoder to the store, setting `x-resumable-stream-id` automatically:
+The routes above serve anyone who knows the id, and the id shows up in response headers, `sessionStorage` and logs. Before you call `run`, save the id together with the user id, for example in Redis under a key of your own with the same TTL. In the resume and stop routes, compare it with the signed-in user, and answer 404 for a stream of someone else.
 
-```ts
+## Stores
+
+| Store | Import | Use for |
+| --- | --- | --- |
+| `createInMemoryResumableStreamStore(options?)` | `assistant-stream/resumable` | Development, or one long-lived process. Lost on restart. |
+| `createRedisResumableStreamStore(client, options?)` | `assistant-stream/resumable/redis` | Production with `redis` (node-redis 5). Pass a connected client. |
+| `createIoredisResumableStreamStore(client, options?)` | `assistant-stream/resumable/ioredis` | Production with `ioredis` 5 or 6, single node or cluster |
+
+Redis options: `keyPrefix` (`"aui:resumable"`), `defaultTtlMs` (24 hours), `pollIntervalMs` (100), `maxChunkBytes`, `readBatchSize`. In-memory options: `defaultTtlMs`, `maxChunkBytes`, `maxEntriesPerStream`, `maxStreams`, `gcIntervalMs`.
+
+- Stream ids match `/^[A-Za-z0-9_.:-]{1,256}$/`. A UUID is fine.
+- The keys of a stream are `<prefix>:{<streamId>}:meta` and `<prefix>:{<streamId>}:data:<generation>`. The braces keep them on one cluster slot.
+- The TTL restarts with every write, so it has to cover the longest silent gap, such as a slow tool call, not the whole run. `ttlMs` on the context overrides the default of the store.
+- Every reader polls Redis every `pollIntervalMs`, the first response included.
+- The Redis stores use `EVALSHA` and `EVAL`. A service without scripting needs your own store.
+
+Leases: when a producer acquires a stream, the store gives it a token, and each append and the final write are applied only while that token still owns the stream. If a stream expires and another request takes the same id, the old producer is refused with the code `missing` and cannot mix its bytes into the new answer. The built-in stores do this by themselves.
+
+## Deployment
+
+- **Serverless.** The platform stops background work when the response ends. `waitUntil` keeps the producer alive: `after` on Next.js, and `ctx.waitUntil` on Cloudflare Workers, where you create the context per request. The function's time limit still applies to the whole run, so raise `maxDuration`.
+- **More than one instance.** The in-memory store cannot work, because the resume request may reach another instance. Use Redis.
+- **Restarts.** The run lives in the process that started it. When that process dies the producer dies too, and readers wait until the TTL ends the stream. Keep the TTL short enough that this is acceptable.
+- **Sensitive content.** The bytes stay in the store until the TTL ends, also after the answer is complete. Shorten the TTL, or call `context.delete(streamId)` when you have saved the message.
+- **Observability.** `createResumableStreamContext` takes `onAcquire(streamId, role)`, `onAppend(streamId, bytes)`, `onFinalize(streamId, status, error?)` and `onError(streamId, error)`. Errors in them are logged and do not affect the stream.
+
+## Context methods and errors
+
+| Method | Result |
+| --- | --- |
+| `run(streamId, makeStream)` | A stream of the stored bytes. Calls `makeStream` only for the first caller of an id. |
+| `resume(streamId)` | The same stream, or `null` when the id is unknown or expired |
+| `requireResume(streamId)` | Throws `ResumableStreamError` with the code `missing` instead of returning `null` |
+| `status(streamId)` | `"streaming"`, `"done"`, `"error"` or `"missing"` |
+| `delete(streamId)` | Removes the stream and ends its readers |
+
+`ResumableStreamError.code` is `missing`, `exists`, `finalized` or `invalid-id`. `run` and `resume` throw `invalid-id` for a malformed id, so return 404 for that in a route that takes the id from the URL.
+
+If the producer's stream fails, the status becomes `error`, and readers get the stored bytes followed by a stream error.
+
+## Other runtimes
+
+The `resumable` option of `AssistantChatTransport` reads only the UI message stream of the AI SDK. For streams written with the `assistant-stream` controller, two helpers do the server part, including the id header:
+
+```ts title="lib/agent-stream.ts"
+import { AssistantTransportEncoder } from "assistant-stream";
 import {
   createResumableAssistantStreamResponse,
   createResumeAssistantStreamResponse,
 } from "assistant-stream/resumable";
-import { resumableContext } from "@/lib/resumable-context";
+import { getResumableContext } from "@/lib/resumable-context";
 
-// POST handler
-return createResumableAssistantStreamResponse({
-  context: resumableContext,
-  streamId,
-  callback: (controller) => {
-    /* same shape as createAssistantStreamResponse */
-  },
-});
+const encoder = () => new AssistantTransportEncoder();
 
-// GET resume handler
-return createResumeAssistantStreamResponse({ context: resumableContext, streamId });
-```
+export async function startRun(streamId: string) {
+  return createResumableAssistantStreamResponse({
+    context: await getResumableContext(),
+    streamId,
+    encoder,
+    callback: async (controller) => {
+      controller.appendText("Hello");
+    },
+  });
+}
 
-Both default to `DataStreamEncoder`; pass `encoder: () => new AssistantTransportEncoder()` (a factory, not an instance) to use a different one. `createResumeAssistantStreamResponse` also takes `missingResponse` (defaults to a 404 JSON body) for when the stream is gone.
-
-## Stores
-
-`createInMemoryResumableStreamStore(options?)` is for development and tests; state lives in a process-local `Map` and does not survive a restart. It returns `ResumableStreamStore & { dispose: () => void }`, call `dispose()` to stop its periodic eviction timer. Options: `defaultTtlMs` (default 24 hours), `maxChunkBytes`, `maxEntriesPerStream`, `maxStreams`, `gcIntervalMs`, and `now` (a clock override for tests).
-
-For production, two Redis-family adapters batch the per-append write and TTL refresh into one pipelined round trip, store chunks as binary, share `keyPrefix`, `defaultTtlMs`, `pollIntervalMs`, and `maxChunkBytes` options, and route Redis Cluster correctly because every stream's keys share a `{streamId}` hash tag. Finalization runs as a server-side Lua script, so the connection must allow `EVAL`.
-
-```ts
-import { createClient } from "redis";
-import { createRedisResumableStreamStore } from "assistant-stream/resumable/redis";
-
-const client = createClient({ url: process.env.REDIS_URL });
-await client.connect();
-export const store = createRedisResumableStreamStore(client, { keyPrefix: "aui:prod" });
-```
-
-`createRedisResumableStreamStore` (from `assistant-stream/resumable/redis`) targets [`redis`](https://www.npmjs.com/package/redis) v5 (node-redis); `createIoredisResumableStreamStore` (from `assistant-stream/resumable/ioredis`) targets [`ioredis`](https://www.npmjs.com/package/ioredis) v5 or v6 and accepts either a `Redis` or a `Cluster` instance. Both take the client as the first argument and `RedisResumableStreamStoreOptions` as the second; the Redis adapters validate `streamId` against `/^[A-Za-z0-9_.:-]{1,256}$/` (UUIDv4 is compatible).
-
-## Custom ResumableStreamStore
-
-For Postgres, Cloudflare Durable Objects, Upstash REST, or any other backend, implement the interface directly (six async methods over an opaque `streamId` and a monotonic byte log):
-
-```ts
-export interface ResumableStreamStore {
-  acquire(streamId: string, options?: ResumableStreamAcquireOptions): Promise<ResumableStreamRole>;
-  append(streamId: string, chunk: Uint8Array): Promise<void>;
-  finalize(streamId: string, status: "done" | "error", error?: string): Promise<void>;
-  read(streamId: string, cursor: string, signal: AbortSignal): AsyncIterable<ResumableStreamEntry>;
-  status(streamId: string): Promise<ResumableStreamStatus>;
-  delete(streamId: string): Promise<void>;
+export async function resumeRun(streamId: string) {
+  return createResumeAssistantStreamResponse({
+    context: await getResumableContext(),
+    streamId,
+    encoder,
+  });
 }
 ```
 
-`acquire` is the only method that needs cross-process atomicity: the first caller for a `streamId` resolves `"producer"`, every later caller (including after `finalize`) resolves `"consumer"`, and the check-and-insert must be one round trip (Redis `SET key value NX EX ttl`; Postgres `INSERT ... ON CONFLICT (stream_id) DO NOTHING RETURNING ...`; Durable Objects one object per `streamId` plus a boolean; Upstash REST `set` with `nx=true`). `append` adds a chunk under a fresh, strictly increasing cursor, observable to `read` before the promise resolves, and should refresh the TTL. `finalize` is an idempotent terminal flip. `read` yields every entry whose cursor sorts after the given cursor (`""` means from the start), then waits for new appends, then completes on finalize; aborting `signal` resolves cleanly without throwing, so implementations must not busy-loop. `status` answers without opening a `read` iterator. `delete` removes all state and terminates active readers, and is a no-op when the stream is already gone. A full worked `Map`-backed example is in the [Custom Resumable Stream Stores](https://www.assistant-ui.com/docs/guides/resumable-stream-stores) guide.
+Both use the data stream format unless you pass an `encoder`, and both need the same one. The second returns 404 when the stream is gone.
 
-## Production notes
+| Runtime | How it resumes |
+| --- | --- |
+| `useChatRuntime` | As above |
+| `useAssistantTransportRuntime` | `resumeApi`, see [assistant-transport](./assistant-transport.md#resume-after-a-reload) |
+| AG-UI with Pydantic AI | `DurableAGUI`, see [python](./python.md#durable-ag-ui-threads) |
+| `useDataStreamRuntime` | No built-in resume. Use one of the others when you need it. |
 
-- **Auth.** The resume route as shown serves any caller who knows the `streamId`. Treat it as opaque, not a credential (it leaks via headers, `sessionStorage`, browser history, access logs); bind it to the requesting user at acquire time and verify the binding on every resume, returning 404 rather than 403 so you do not confirm the stream's existence to a caller who does not own it.
-- **`waitUntil` on serverless.** Vercel and Cloudflare tear the handler down once the response returns, which would kill the producer task; pass `after` from `next/server`, or forward `ExecutionContext.waitUntil` on Workers.
-- **TTL.** Streams expire 24 hours after the last write by default. Shorten it (5 to 30 minutes) when chunks carry sensitive payloads; extend it for agent tasks that legitimately run past a day. Configure `defaultTtlMs` on the store for the global default, `ttlMs` on the context for a per-deployment override, and keep the store TTL, any owner-binding key, and any signed cookie referencing `streamId` in sync.
-- **Multi-tenant isolation.** Set a per-environment `keyPrefix` on the Redis stores so tenants cannot collide, and so an incident response `SCAN` can target one tenant without touching the rest.
-- **Resource limits.** The in-memory store enforces `maxChunkBytes`, `maxEntriesPerStream`, and `maxStreams`, caps the Redis adapters leave to the database (`maxmemory` plus an eviction policy, and application-level rate limiting).
-- **Incident response.** Log the acquiring user, request id, and IP on every `onAcquire`, and the finalize status on every `onFinalize`. To contain a suspected leak, rotate `keyPrefix`, invalidate any session cookie referencing a `streamId`, drop the owner-binding keys for affected users, and shorten `defaultTtlMs` temporarily so orphaned streams roll off quickly.
+## Your own store
 
-See [Resumable Stream Deployment](https://www.assistant-ui.com/docs/guides/resumable-stream-deployment) for the full treatment with runnable snippets.
+Implement `ResumableStreamStore` for another database: `acquire`, `append`, `finalize`, `read`, `status` and `delete`, plus the optional `acquireLease`. The parts that go wrong:
 
-## Exports
+- `acquire` must check and insert in one atomic step, for example `INSERT ... ON CONFLICT DO NOTHING`. A read followed by a write lets two producers mix their bytes.
+- `read(streamId, cursor, signal)` yields entries after the cursor, waits for new ones, and ends when the stream is finalized. An empty cursor means from the beginning. It must return without an error when `signal` aborts.
+- `finalize` returns `false` when the stream was already finished or the lease is not valid.
+- Copy the bytes on append and on read.
 
-`assistant-stream/resumable`: `createResumableStreamContext`, `createInMemoryResumableStreamStore`, `createResumableAssistantStreamResponse`, `createResumeAssistantStreamResponse`, `RESUMABLE_STREAM_ID_HEADER`, `ResumableStreamError`, plus the types `ResumableStreamContext`, `ResumableStreamContextOptions`, `InMemoryResumableStreamStoreOptions`, `CreateResumableAssistantStreamResponseOptions`, `CreateResumeAssistantStreamResponseOptions`, `ResumableStreamErrorCode`, `ResumableStreamStore`, `ResumableStreamRole`, `ResumableStreamStatus`, `ResumableStreamEntry`, `ResumableStreamAcquireOptions`.
+The full contract with an example is in the [custom store guide](https://www.assistant-ui.com/docs/guides/resumable-stream-stores).
 
-`assistant-stream/resumable/redis`: `createRedisResumableStreamStore`, plus the types `RedisLikeClient`, `RedisResumableStreamStoreOptions`, `RedisFinalizeOptions`. `assistant-stream/resumable/ioredis`: `createIoredisResumableStreamStore` (same option type).
+## Gotchas
 
-`@assistant-ui/ai-sdk`: `AssistantChatTransport` (with the `resumable` option), `createResumableSessionStorage`, `useChatRuntime`, `RESUMABLE_STREAM_ID_HEADER` (re-exported), plus the types `AssistantChatResumableOptions`, `ResumableClientStorage`.
+| Symptom | Cause | Fix |
+| --- | --- | --- |
+| After a reload the answer stays cut off where it was | The model call was aborted with the request, or the platform stopped the producer | Do not pass `req.signal`, and set `waitUntil` |
+| The resume route answers 404 in development | A hot reload or a restart created a new in-memory store | Keep the context on `globalThis`, or use Redis |
+| The answer appears twice after a reload | The replay has another message id | Pass `generateMessageId` and `originalMessages` |
+| A finished or stopped answer resumes again | No `finish` event was seen, so the id was kept | Clear the storage on Stop. For another format, pass `isFinishEvent` in `resumable`. |
+| Another conversation continues in the open thread | All threads share one storage key | Use a key per thread |

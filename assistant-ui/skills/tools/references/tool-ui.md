@@ -1,253 +1,216 @@
 # Tool UI
 
-A tool call renders through the `render` (or `renderText`) field of its toolkit entry. The renderer receives the live call, so it covers the streaming arguments, the running state, the result, and any question the runtime raises before the tool may proceed.
+The renderer half of a toolkit entry: what `render` receives, how to branch on it, and which renderer runs. For renderers that ask the user something, continue in [human-in-loop.md](./human-in-loop.md).
 
-## Contents
+- [Props](#props)
+- [Branch on status, result and isError](#branch-on-status-result-and-iserror)
+- [renderText](#rendertext)
+- [Streaming arguments](#streaming-arguments)
+- [Interim results](#interim-results)
+- [Which renderer runs](#which-renderer-runs)
+- [Renderers that need props or state](#renderers-that-need-props-or-state)
+- [Data parts](#data-parts)
+- [Gotchas](#gotchas)
 
-- [Renderer props](#renderer-props) | [Status states](#status-states) | [renderText and display](#rendertext-and-display) | [Streaming arguments](#streaming-arguments) | [Partial results](#partial-results) | [Deferred rendering](#deferred-rendering) | [Renderers that need component state](#renderers-that-need-component-state) | [Elapsed time](#elapsed-time) | [ToolFallback and ToolGroup](#toolfallback-and-toolgroup) | [Data parts](#data-parts)
+## Props
 
-## Renderer props
+`render` is a React component and may use hooks. Type a standalone one with `ToolCallMessagePartComponent<Args, Result>`.
 
-`ToolCallMessagePartProps<TArgs, TResult>` is the full tool-call part plus three callbacks.
+| Prop | Meaning |
+| --- | --- |
+| `args`, `argsText` | The arguments as an object and as raw JSON. Both are partial while the model writes them, so any field can be missing |
+| `result` | The tool's result, or an interim value while `isPreliminary` is set |
+| `isError` | The result is an error |
+| `status` | See below |
+| `toolName`, `toolCallId` | The name the model used and the id of this call |
+| `artifact` | UI-only data attached to a result |
+| `interrupt`, `resume` | A paused `human()` request and its answer |
+| `approval`, `respondToApproval` | A server-side approval request and its answer |
+| `addResult` | Completes the call with a result from the UI |
+| `messages` | A sub-agent's messages, see [multi-agent.md](./multi-agent.md) |
 
-| Field | Type | Description |
-| --- | --- | --- |
-| `args` | `TArgs` | Parsed arguments, partial while the model is still streaming them |
-| `argsText` | `string` | Raw, possibly partial JSON |
-| `result` | `TResult \| undefined` | The result, once the call has one |
-| `isError` | `boolean \| undefined` | Whether the result represents a failure |
-| `status` | `ToolCallMessagePartStatus` | See below |
-| `toolName` | `string` | The name the model called |
-| `toolCallId` | `string` | Stable id for this invocation |
-| `timing` | `ToolCallTiming \| undefined` | Wall clock start and completion, when tracked |
-| `interrupt` | `{ type: "human"; payload: unknown } \| undefined` | A paused `human()` request |
-| `approval` | object `\| undefined` | Approval gate state: `id`, `approved?`, `options?`, `optionId?`, `resolution?` |
-| `addResult` | `(result) => void` | Sets this part's result from the renderer instead of an executor |
-| `resume` | `(payload: unknown) => void` | Resumes a paused frontend execution |
-| `respondToApproval` | `(response: ToolApprovalResponse) => Promise<void>` | Answers an approval gate |
+## Branch on status, result and isError
 
-Type a standalone renderer with `ToolCallMessagePartComponent`.
+A call without a final result takes the status of its message. A call with a final result is always `complete`, also when that result is an error.
 
-```tsx
+| `status.type` | Meaning |
+| --- | --- |
+| `running` | Arguments are streaming, the tool is executing, or an interim result is showing |
+| `requires-action` | The message waits for the user. Check `interrupt` or `approval` to know whether this call is the one waiting |
+| `complete` | There is a final result, or the message completed without one |
+| `incomplete` | The run ended first. `status.reason` is `"cancelled"`, `"error"`, `"length"`, `"content-filter"`, `"tool-calls"` or `"other"` |
+
+So a tool fails in two ways: `execute` throws, which gives `complete` with `isError`, or the run stops, which gives `incomplete`. Handle both:
+
+```tsx title="components/search-tool-ui.tsx"
 import type { ToolCallMessagePartComponent } from "@assistant-ui/react";
 
-type Args = { query: string };
-type Result = { results: { title: string; url: string }[] };
+type SearchResult = { url: string; title: string };
 
-export const WebSearchToolUI: ToolCallMessagePartComponent<Args, Result> = ({
-  args,
-  status,
-  result,
-}) => (
-  <div>
-    <span>Search results for: {args.query}</span>
-    {status.type === "running" && <LoadingSpinner />}
-    {result?.results.map((item) => (
-      <a key={item.url} href={item.url}>
-        {item.title}
-      </a>
-    ))}
-  </div>
-);
-```
-
-## Status states
-
-```tsx
-render: ({ status }) => {
-  switch (status.type) {
-    case "running":
-      return <LoadingState />;
-    case "requires-action":
-      return <UserInputRequired reason={status.reason} />;
-    case "incomplete":
-      if (status.reason === "cancelled") return <div>Operation cancelled</div>;
-      if (status.reason === "error") return <ErrorDisplay error={status.error} />;
-      return <div>Failed: {status.reason}</div>;
-    case "complete":
-      return <SuccessDisplay />;
+export const SearchToolUI: ToolCallMessagePartComponent<
+  { query: string },
+  { results: SearchResult[] }
+> = ({ args, result, status, isError }) => {
+  if (status.type === "incomplete") {
+    return <p>{status.reason === "cancelled" ? "Cancelled" : "Failed"}</p>;
   }
+  if (isError) return <p>The search failed</p>;
+  if (!result) return <p>Searching for {args.query ?? "…"}</p>;
+  return (
+    <ul>
+      {result.results.map((item) => (
+        <li key={item.url}>
+          <a href={item.url}>{item.title}</a>
+        </li>
+      ))}
+    </ul>
+  );
 };
 ```
 
-`requires-action` carries `reason: "tool-calls" | "interrupt"`. Handle every branch: a renderer that assumes `result` is defined crashes on the running and cancelled paths.
+## renderText
 
-## renderText and display
+`renderText` is a one-line status instead of a component. `running` is a value or a function of `{ args }`, and `complete` is a value or a function of `{ args, result }`.
 
-`renderText` replaces a component with a one-line status. Each of `running` and `complete` is a string or a function of `({ args, result })`.
-
-```tsx
-renderText: {
-  running: ({ args }) => `Searching for ${args.query}`,
-  complete: "Search complete",
-},
-```
-
-`display` on the entry is `"inline"` by default, which lets the tool card sit inside the collapsed tool group. Set `display: "standalone"` for UI that should stand on its own, such as a human-in-the-loop form or a generative surface for a backend tool.
+`running` covers `running` and `requires-action`. `complete` covers everything else, including cancelled and failed calls, where `result` can be `undefined`. Read it as `result?.count`, and use `render` when the text must tell success from failure. If an entry has both fields, `render` wins.
 
 ## Streaming arguments
 
-`useToolArgsStatus` reports per-field streaming state inside a tool-call renderer. Each top-level key of the args object moves from `"streaming"` to `"complete"` as the partial JSON arrives.
+`useToolArgsStatus` reports which arguments are final. Call it inside a tool renderer; anywhere else it throws.
 
-```tsx
-import { useToolArgsStatus } from "@assistant-ui/react";
-
-const toolkit = defineToolkit({
-  submit_form: {
-    type: "backend",
-    render: ({ args }) => {
-      const { propStatus } = useToolArgsStatus<{ email: string; phone: string }>();
-      return (
-        <form>
-          <input
-            value={args.email ?? ""}
-            className={propStatus.email === "streaming" ? "loading" : ""}
-            disabled
-          />
-          <input
-            value={args.phone ?? ""}
-            className={propStatus.phone === "streaming" ? "loading" : ""}
-            disabled
-          />
-        </form>
-      );
-    },
-  },
-});
-```
-
-## Partial results
-
-A streaming executor can publish intermediate results, so read `result` defensively while `status.type === "running"`.
-
-```tsx
-render: ({ result, status }) => (
-  <div>
-    {status.type === "running" && <Progress value={result?.progress ?? 0} />}
-    {(result?.insights ?? []).map((insight: string, i: number) => (
-      <p key={i}>{insight}</p>
-    ))}
-  </div>
-),
-```
-
-## Deferred rendering
-
-When partial arguments would render a misleading intermediate state, or the component is expensive to mount, return `null` until the call completes. The arguments still stream into `args`; you just ignore them until then.
-
-```tsx
-render: ({ args, status }) => {
-  if (status.type !== "complete") return null;
-  return <Chart title={args.title} data={args.series} />;
-},
-```
-
-To place the component outside the message parts, gate at the message level with `AuiIf` and read the captured part from `s.message.parts`.
-
-```tsx
-import { AuiIf, MessagePrimitive, useAuiState } from "@assistant-ui/react";
-
-function PostMessageCard() {
-  const parts = useAuiState((s) => s.message.parts);
-  const chartCall = parts.find(
-    (p) => p.type === "tool-call" && p.toolName === "render_chart",
-  );
-  if (!chartCall) return null;
-  return <Chart {...chartCall.args} />;
-}
-
-<MessagePrimitive.Root>
-  <MessagePrimitive.Parts />
-  <AuiIf
-    condition={(s) =>
-      s.message.role === "assistant" && s.message.status?.type === "complete"
-    }
-  >
-    <PostMessageCard />
-  </AuiIf>
-</MessagePrimitive.Root>;
-```
-
-## Renderers that need component state
-
-A `render` field is static. When the UI needs props or state from the component tree, build the toolkit in a hook with `useInlineRender` and mount it on a scoped provider.
-
-```tsx title="inventory-toolkit.tsx"
+```tsx title="components/chart-tool-ui.tsx"
 "use client";
 
-import { defineToolkit, useInlineRender } from "@assistant-ui/react";
-import { useMemo } from "react";
+import {
+  useToolArgsStatus,
+  type ToolCallMessagePartComponent,
+} from "@assistant-ui/react";
+import { Chart } from "@/components/chart";
 
-export function useInventoryToolkit(productId: string) {
-  const renderInventory = useInlineRender(({ result }) => (
-    <p>
-      Stock for {productId}: {result.quantity} in {result.warehouse}
-    </p>
-  ));
+type ChartArgs = { title: string; series: number[] };
 
-  return useMemo(
-    () =>
-      defineToolkit({
-        check_inventory: { type: "backend", render: renderInventory },
-      }),
-    [renderInventory],
-  );
-}
+export const ChartToolUI: ToolCallMessagePartComponent<ChartArgs> = ({
+  args,
+}) => {
+  const { argsStatus, propStatus, status } = useToolArgsStatus<ChartArgs>();
+
+  if (argsStatus !== "complete" || status === "incomplete") {
+    return (
+      <p data-streaming={propStatus.title === "streaming"}>{args.title}</p>
+    );
+  }
+  return <Chart title={args.title} data={args.series} />;
+};
 ```
 
-```tsx title="ProductPage.tsx"
-import { AuiConfig, AuiProvider, Tools, useAui } from "@assistant-ui/react";
-import { useInventoryToolkit } from "./inventory-toolkit";
+- `propStatus[key]` is `"streaming"`, `"complete"`, or missing when the field has not arrived.
+- `argsStatus` covers the whole object. It turns `"complete"` when the arguments are final, which is before the tool finishes. It is also `"complete"` when the run stopped halfway, so exclude `"incomplete"` as above.
+- To wait for the result instead, return `null` until `result !== undefined && !isPreliminary`. `complete` alone is not enough, because a message can finish without a result.
 
-function ProductPage({ productId }: { productId: string }) {
-  const toolkit = useInventoryToolkit(productId);
+## Interim results
+
+A server tool whose `execute` is an async generator sends each yielded value as a result. `isPreliminary` stays `true`, and `status.type` stays `"running"`, until the last one. Read `result` defensively while it grows.
+
+## Which renderer runs
+
+The first match wins:
+
+1. The renderer registered for the tool name through `Tools({ toolkit })`. If two registrations share a name, the first one registered.
+2. The MCP App renderer, for a call that carries a `ui://` app (see [mcp-apps.md](./mcp-apps.md)).
+3. The fallback. In the installed `Thread` that is `ToolFallback`, which shows the arguments and result and has controls for every kind of approval.
+
+Replace the fallback for all unregistered tools with `<Thread components={{ ToolFallback: MyToolCard }} />`. In your own message component, `part.toolUI` is the registered renderer or `null`:
+
+```tsx title="components/assistant-parts.tsx"
+import { MessagePrimitive } from "@assistant-ui/react";
+import { MarkdownText } from "@/components/assistant-ui/elements/markdown-text";
+import { ToolFallback } from "@/components/assistant-ui/elements/tool-fallback.aui";
+
+export const AssistantParts = () => (
+  <MessagePrimitive.Parts>
+    {({ part }) => {
+      if (part.type === "text") return <MarkdownText />;
+      if (part.type === "tool-call")
+        return part.toolUI ?? <ToolFallback {...part} />;
+      return null;
+    }}
+  </MessagePrimitive.Parts>
+);
+```
+
+`display: "standalone"` on the entry keeps the call out of the collapsed tool group. Set it on anything the user should see without opening the group. Human tools and MCP Apps are standalone already.
+
+## Renderers that need props or state
+
+A renderer from a module cannot see the props of the component that mounts the toolkit, and a new inline function on each render would remount the UI. `useInlineRender` returns a component with a stable identity that always calls your latest function. A toolkit built this way is a plain one, so it uses `type: "backend"`:
+
+```tsx title="components/product-tools.tsx"
+"use client";
+
+import {
+  AuiConfig,
+  AuiProvider,
+  defineToolkit,
+  Tools,
+  useAui,
+  useInlineRender,
+} from "@assistant-ui/react";
+import { useMemo, type ReactNode } from "react";
+
+export function ProductTools({
+  productName,
+  children,
+}: {
+  productName: string;
+  children: ReactNode;
+}) {
+  const renderStock = useInlineRender<
+    { productId: string },
+    { quantity: number }
+  >(({ result }) => (
+    <p>
+      {productName}: {result?.quantity ?? "…"} in stock
+    </p>
+  ));
+  const toolkit = useMemo(
+    () =>
+      defineToolkit({ check_stock: { type: "backend", render: renderStock } }),
+    [renderStock],
+  );
+
   const aui = useAui();
   const config = AuiConfig({ tools: Tools({ toolkit }) });
   return (
     <AuiProvider extends={aui} config={config}>
-      <div>Product details</div>
+      {children}
     </AuiProvider>
   );
 }
 ```
 
-`useInlineRender` keeps the renderer identity stable, so the tool subtree is not remounted on every parent render.
-
-## Elapsed time
-
-`useToolCallElapsed()` returns the elapsed milliseconds of the current tool call, ticking once per second while it runs. It reads `part.timing` and returns `undefined` outside a tool-call scope, when no timing was recorded, or when the call ended without a recorded completion.
-
-```tsx
-import { useToolCallElapsed } from "@assistant-ui/react";
-
-function ToolDuration() {
-  const elapsedMs = useToolCallElapsed();
-  if (elapsedMs === undefined) return null;
-  return <span>{(elapsedMs / 1000).toFixed(1)}s</span>;
-}
-```
-
-## ToolFallback and ToolGroup
-
-A tool call with no registered renderer falls back to the `ToolFallback` element: a collapsed one-line summary that opens into the arguments, the result, and the approval controls when the call is waiting on a decision. `ToolGroup` collapses consecutive tool calls in one turn behind a single row. Both are copied into your project by the CLI.
-
-```bash
-npx assistant-ui@latest add tool-fallback tool-group
-```
-
-Replace the fallback for every unregistered tool with `<Thread components={{ ToolFallback: MyToolCard }} />`; a tool with its own renderer still wins. `ToolFallback` renders declared approval options automatically, including the confirmation step. Both elements are documented in the [elements skill](../../elements/SKILL.md).
+The messages must render below this provider. A nested `tools` scope replaces the outer one for its subtree, so renderers from an outer `Tools` do not apply inside it. Include them in this toolkit if you need both.
 
 ## Data parts
 
-Tool UI is for calls the model makes. When the backend or orchestrator decides what to render and pushes a named data event onto the assistant message, register the renderer with `makeAssistantDataUI` instead: data parts arrive as terminal events, so the renderer fires once with the final data and needs no deferred pattern.
+When your backend, not the model, decides what to show, it sends a named data part and no tool call is involved. Register the renderer once inside the provider:
 
-```tsx
+```tsx title="components/progress-data-ui.tsx"
+"use client";
+
 import { makeAssistantDataUI } from "@assistant-ui/react";
 
-export const ChartUI = makeAssistantDataUI<{ series: number[]; title: string }>({
-  name: "chart",
-  render: ({ data }) => <Chart title={data.title} series={data.series} />,
+export const ProgressDataUI = makeAssistantDataUI<{ step: string }>({
+  name: "progress",
+  render: ({ data }) => <p>{data.step}</p>,
 });
 ```
 
-Mount `<ChartUI />` once inside the provider tree; it renders nothing itself and only registers the renderer. `useAssistantDataUI` is the hook form. For UI the model composes from a vocabulary you ship, see the [generative-ui skill](../../generative-ui/SKILL.md).
+Render `<ProgressDataUI />` anywhere below `AssistantRuntimeProvider`. For the AI SDK, the part type on the wire is `data-progress`.
+
+## Gotchas
+
+- **The renderer crashes while streaming.** `args` fields arrive one by one. Treat every field as optional until `argsStatus` is `"complete"`.
+- **A successful card shows for a failed MCP call.** MCP tools return their whole `CallToolResult`, and a tool-level error is `result.isError`, not the `isError` prop. See [mcp-server.md](./mcp-server.md).
+- **An interactive card is hidden.** It sits in the collapsed tool group. Set `display: "standalone"`.
+- **An iframe or chart remounts on every message update.** The renderer is created during render. Move it to module scope or use `useInlineRender`.
+- **Controls stay live in old messages.** Once `result` or a settled `approval` exists, render a record of the decision instead of the buttons.

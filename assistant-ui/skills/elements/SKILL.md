@@ -1,44 +1,32 @@
 ---
 name: elements
-description: "Installs and customizes assistant-ui elements, the styled shadcn-style component catalog served from the r.assistant-ui.com registry through `npx assistant-ui@latest add <item>`. Use when adding a prebuilt chat surface or widget (Thread, ThreadList, AssistantModal, AssistantSidebar, ToolFallback, ToolGroup, MarkdownText, Reasoning, Sources, Attachment, ModelSelector, Voice orb, McpConfig) or one of the 120 standalone elements (approval card, agent plan, code diff, data table, chart, and so on), choosing between runtime-connected `<name>.aui.tsx` files and props-driven standalone files, overriding Thread slots through the `components` prop, editing the copied source under `components/assistant-ui/elements/`, or picking the Radix versus Base UI flavor in `components.json`. Route here when an import from `@/components/assistant-ui/...` fails, an element renders unstyled, or the CLI installs the wrong flavor. For unstyled building blocks use primitives; for the CLI scaffold itself use setup."
+description: "Installs and customizes assistant-ui elements, the styled chat components copied into `components/assistant-ui/elements/`: Thread, ThreadList, AssistantModal, ToolFallback, ModelSelector, and over 100 props-driven ones such as approval cards, plans, diffs, tables and charts. Use to add or restyle one, fill a Thread slot through `components`, choose between a `.aui` file and its props-driven twin, fix a failing `@/components/assistant-ui/...` import or a Radix versus Base UI mismatch, or update a copied element without losing edits. Use primitives for unstyled parts and setup for a first install."
 license: MIT
 ---
 
-# assistant-ui Elements
+# Elements
 
-**Always consult [assistant-ui.com/llms.txt](https://www.assistant-ui.com/llms.txt) for the latest API.**
+Elements are styled React components built with Tailwind CSS v4 and shadcn/ui. Installing one copies its source into the project, so you change it by editing the file. The behavior underneath stays in npm packages.
 
-Elements are the styled, copy-into-your-project components that sit on top of the unstyled primitives. Every element is a TSX file the CLI copies into `components/assistant-ui/elements/`, so you own the source and customize it in place. The catalog at [assistant-ui.com/elements](https://www.assistant-ui.com/elements) documents each one with a live demo, a runtime recipe, and a standalone recipe.
+Written for the 0.16 release line. If the project has other versions installed, trust the types in its node_modules, then the docs: add .mdx to any docs URL for Markdown, or start at [llms.txt](https://www.assistant-ui.com/llms.txt).
 
-## References
+## Pick the right file
 
-- [./references/catalog.md](./references/catalog.md) -- every element by section with its registry item and installed file
-- [./references/aui-elements.md](./references/aui-elements.md) -- the runtime-connected elements (Thread, ThreadList, AssistantModal, AssistantSidebar, ToolFallback, ToolGroup, Reasoning, Sources, Attachment, ModelSelector, Voice, McpConfig, and the renderers)
-- [./references/standalone-elements.md](./references/standalone-elements.md) -- props-driven elements grouped by section, with the prop shapes that matter
+| Kind | File | Registry item | Data comes from |
+| --- | --- | --- | --- |
+| Runtime-connected | `elements/<name>.aui.tsx` | `thread`, `reasoning`, `task-card` | The nearest `AssistantRuntimeProvider` |
+| Standalone | `elements/<name>.tsx` | `elements-agent-plan`, `elements-code-diff` | Props |
+| Message renderer | `elements/<name>.tsx` | `markdown-text`, `image`, `file` | The message part it renders |
 
-## Two kinds of element
+If the data is already in the thread, take the runtime-connected file. If you hold it in your own state, or it comes from a tool's arguments or result, take the standalone one. For a normal chat start with `thread`, which brings its message renderers, and add the rest around it.
 
-| Kind | File | Needs a runtime | Registry item |
-|------|------|-----------------|---------------|
-| Runtime-connected | `elements/<name>.aui.tsx` | Yes, reads the nearest `AssistantRuntimeProvider` | short name: `thread`, `thread-list`, `tool-fallback`, `reasoning`, ... |
-| Standalone | `elements/<name>.tsx` | No, everything comes in through props | `elements-<slug>`: `elements-agent-plan`, `elements-code-diff`, ... |
-| Renderer | `elements/<name>.tsx` | Used from a `.aui` element or a toolkit `render` | `markdown-text`, `syntax-highlighter`, `shiki-highlighter`, `mermaid-diagram`, `generative-ui` |
-
-A few elements exist in both forms. `thread-list` installs the runtime-connected sidebar list and `elements-thread-list` installs the props-driven one; the same split applies to `reasoning`, `sources`, `tool-group`, `model-selector`, `message-timing`, `context-display`, `voice` (the orb), `attachment` (`elements-message-attachment`), `quote` (`elements-quote-reply`), and `follow-up-suggestions` (`elements-suggestions`). Pick `.aui` when the data is already in the thread; pick standalone when you render from your own state, a tool result, or a design mock.
+Fifteen names exist in both kinds, usually with the same component name. `ThreadList` from `thread-list.aui` lists the runtime's threads; `ThreadList` from `thread-list` needs a `threads` prop. When props are unexpectedly required or missing, check the import path first.
 
 ## Install
 
-```bash
-npx assistant-ui@latest init                 # once per project: components.json, style, base elements
-npx assistant-ui@latest add thread thread-list
-npx assistant-ui@latest add elements-agent-plan elements-code-diff
-```
+For a project without assistant-ui, use [setup](../setup/SKILL.md). To add elements to a project that has it, make sure `components.json` has this entry:
 
-`add` wraps `npx shadcn@latest add` with the registry URL, pulls registry dependencies (for example `thread` brings `markdown-text`, `tool-fallback`, `tool-group`, `reasoning`, `sources`, `attachment`, `image`, `file`, `follow-up-suggestions`, `tooltip-icon-button`) and npm dependencies (`@assistant-ui/react`, `lucide-react`, `tw-shimmer`). Standalone elements pull `elements-surfaces` for the shared tokens.
-
-Without a `components.json` the CLI warns and installs the Base UI flavor. To let the shadcn CLI resolve elements directly, register the style-aware URL:
-
-```json
+```json title="components.json"
 {
   "registries": {
     "@assistant-ui": "https://r.assistant-ui.com/styles/{style}/{name}.json"
@@ -46,11 +34,24 @@ Without a `components.json` the CLI warns and installs the Base UI flavor. To le
 }
 ```
 
-Then `npx shadcn@latest add @assistant-ui/thread` works too. Styles named `base-*` receive the Base UI flavor; every other style receives Radix. Most elements compose only `@assistant-ui/react` primitives and ship one source for both; the ones that touch library-specific surfaces (`tooltip-icon-button`, `attachment`, `context-display`, `message-timing`, `mcp-config`, `threadlist-sidebar`, `assistant-modal`, `model-selector`, and the shared `select`, `tabs`, `accordion`, `badge`, `direction`) have a dedicated Base UI variant. The plain `https://r.assistant-ui.com/{name}.json` URL stays a Radix fallback.
+Then add items by name. Dependencies between elements, npm packages and the CSS they need come along:
 
-## Use a runtime-connected element
+```bash
+npx shadcn@latest add @assistant-ui/thread @assistant-ui/thread-list
+npx shadcn@latest add @assistant-ui/elements-agent-plan
+```
 
-```tsx
+`npx assistant-ui@latest add thread` does the same for a person in a terminal. When a coding agent runs `add`, `init` or `create` outside a `setup` session, the command stops with exit code 2. Pass `--force` only if the user asked for that command.
+
+Afterwards check that the new file exists. If a file the item needs, such as `surfaces.tsx` or `button.tsx`, was edited, shadcn asks whether to overwrite it, even with `--yes`. In a shell without a terminal the command ends at that prompt with exit code 0, and the remaining files are never written. Answer no to keep the edited files and still get the new ones:
+
+```bash
+yes n | npx shadcn@latest add @assistant-ui/elements-todo-list --yes
+```
+
+## Use it
+
+```tsx title="app/assistant.tsx"
 "use client";
 
 import { AssistantRuntimeProvider } from "@assistant-ui/react";
@@ -58,84 +59,107 @@ import { useChatRuntime } from "@assistant-ui/ai-sdk";
 import { Thread } from "@/components/assistant-ui/elements/thread.aui";
 import { ThreadList } from "@/components/assistant-ui/elements/thread-list.aui";
 
-export default function Chat() {
+export function Assistant() {
   const runtime = useChatRuntime();
+
   return (
     <AssistantRuntimeProvider runtime={runtime}>
       <div className="flex h-dvh">
-        <ThreadList />
-        <Thread />
+        <aside className="w-64 overflow-y-auto border-e p-2">
+          <ThreadList />
+        </aside>
+        <div className="min-w-0 flex-1">
+          <Thread />
+        </div>
       </div>
     </AssistantRuntimeProvider>
   );
 }
 ```
 
-`Thread` takes no runtime prop; it reads the nearest provider. It renders the welcome screen, a history skeleton while a switched thread loads, the message list, the scroll-to-bottom pill, follow-up suggestions, and the composer.
+`Thread` fills its parent and scrolls inside it, so every parent needs a real height. A standalone element needs only props, for example `<AgentPlan steps={["Plan", "Build"]} activeIndex={1} />`. To show one for a tool call, return it from the tool's `render`; see [standalone elements](./references/standalone-elements.md#render-one-from-a-tool-call).
 
-### Override a slot instead of forking the file
+## Customize
 
-```tsx
-import { Thread, type ThreadComponents } from "@/components/assistant-ui/elements/thread.aui";
+Use the first step that is enough:
 
-const THREAD_COMPONENTS: ThreadComponents = {
-  Welcome: () => <h1 className="text-2xl">Ask me anything</h1>,
-  ToolFallback: MyToolFallback,
+1. **Theme variables.** Colors, radius and fonts follow the shadcn variables in the global stylesheet (`--primary`, `--muted`, `--border`, `--radius`, `--font-sans`), so the chat matches the app without edits.
+2. **A slot.** `Thread` takes `components` with `Welcome`, `AssistantMessage`, `Indicator`, `ToolFallback`, `ToolGroup`, `ReasoningGroup`, `TaskGroup` and `ComposerExtra`. Slots survive an update of the file.
+3. **Your copy.** Edit the file for everything else, such as the action bar, the user message or the composer layout. `Thread` sets `--thread-max-width` and the `--composer-*` variables as inline styles on its root, so change them there.
+
+```tsx title="components/chat.tsx"
+"use client";
+
+import {
+  Thread,
+  type ThreadComponents,
+} from "@/components/assistant-ui/elements/thread.aui";
+
+const components: ThreadComponents = {
+  Welcome: () => (
+    <h1 className="mb-6 px-2 text-2xl font-medium">Ask about your orders</h1>
+  ),
 };
 
 export function Chat() {
-  return <Thread components={THREAD_COMPONENTS} autoFocus={false} />;
+  return <Thread components={components} />;
 }
 ```
 
-Slots: `AssistantMessage`, `Welcome`, `ToolFallback`, `ToolGroup`, `ReasoningGroup`. Define the object at module scope or memoize it, otherwise every parent render remounts the message subtrees. For per-tool UI, register `render` on the toolkit entry (see [tools](../tools/SKILL.md)) rather than overriding `ToolFallback`; a tool UI registered by name wins over the slot.
+Keep `components` outside the component that renders `Thread`. For the UI of one specific tool use its toolkit `render`, not a slot.
 
-### Restyle
+## Update a copied element
 
-`Thread` sets `--thread-max-width`, `--composer-bg`, `--composer-radius`, and `--composer-padding` inline on `ThreadPrimitive.Root`, so change them by editing your copy of `thread.aui.tsx`, not from an outer class. Everything else is Tailwind on the copied file.
+`npx assistant-ui@latest update` upgrades packages and never touches copied files. To bring a copy up to date:
 
-## Use a standalone element
+1. Commit, so that your edits are in Git.
+2. See what would change. `--dry-run` lists every file, dependencies included, and `--diff <path>` compares one file with the registry's version. Neither writes anything. In a project with a `src` folder the path starts with `src/`.
 
-```tsx
-import { AgentPlan } from "@/components/assistant-ui/elements/agent-plan";
-
-<AgentPlan
-  steps={["Read the schema", "Write the migration", "Run the tests"]}
-  activeIndex={1}
-/>;
+```bash
+npx shadcn@latest add @assistant-ui/thread --dry-run
+npx shadcn@latest add @assistant-ui/thread --diff components/assistant-ui/elements/thread.aui.tsx
 ```
 
-Standalone elements take plain props (here `steps: readonly string[]` and `activeIndex: number`, plus any `div` props) and never read runtime state, so they work in a tool `render`, in a dashboard, or in Storybook. Each catalog page's "Standalone" tab shows the exact prop shape; the [standalone reference](./references/standalone-elements.md) summarizes the ones you will reach for most.
+3. Apply the upstream changes to your file by hand. If your edits are smaller than the upstream changes, add with `--overwrite` instead and put your edits back from `git diff`.
 
-## Shared surface tokens
+`--overwrite` replaces every differing file in the item's dependency tree, not only the one you named. `add assistant-modal --overwrite` also resets an edited `thread.aui.tsx`, `thread-list.aui.tsx` and `components/ui/button.tsx`.
 
-`elements-surfaces` installs `components/assistant-ui/elements/surfaces.tsx`, a set of class-string constants and two helpers that give every element the same look: `paper` and `floating` (card and popover fills), `field` and `fieldInteractive` (inputs), `pressable`, `ghostButton`, `inkButton`, `mono`, `live` (the streaming accent), `iconSwap` and `labelSwap` transitions, `collapsePanel`, `codeScroll` and `codeSurface`, plus `ShimmerLabel` and `SwapLabel`. Reuse them in your own components with `cn(...)` from `@/lib/utils` (the CLI scaffolds `lib/utils.ts` if it is missing) so custom UI matches the catalog.
+## Radix or Base UI
 
-## Common Gotchas
+shadcn/ui exists for both libraries, and the `style` in `components.json` decides: a name that starts with `base-` means Base UI, anything else means Radix. The `{style}` in the registry URL picks the matching elements. Without that entry, `npx shadcn@latest add @assistant-ui/...` still works but always installs the Radix version.
 
-**`Cannot find module '@/components/assistant-ui/thread'`**
-- Elements moved under `elements/` and runtime-connected files carry the `.aui` suffix: `@/components/assistant-ui/elements/thread.aui`. Renderers and standalone elements have no suffix.
+In your edits, compose Base UI's `components/ui` parts with `render={<a href="/" />}` and Radix ones with `asChild`. Primitives from `@assistant-ui/react` accept both. After changing `style`, add the elements again with `--overwrite`.
 
-**Element renders but looks unstyled**
-- The registry assumes Tailwind v4 and the shadcn theme variables in `globals.css` (`@import "tailwindcss"` plus the `--background`, `--foreground`, `--border` family). `npx assistant-ui@latest init` writes them; in a hand-rolled project copy them from a `create` scaffold.
+## Gotchas
 
-**CLI installed the wrong flavor**
-- `add` reads the `style` field of `components.json`; `base-*` styles get Base UI, anything else gets Radix. Fix the style, then re-add with `--overwrite`.
+| Symptom | Cause | Fix |
+| --- | --- | --- |
+| `Cannot find module '@/components/assistant-ui/thread'` | The path is wrong | Runtime-connected files are `elements/<name>.aui`, all others `elements/<name>`. If the project has files directly in `components/assistant-ui/`, they are an older copy; see [update](../update/SKILL.md) |
+| `Cannot find module '@/lib/utils'` | `components.json` exists but `shadcn init` never ran. Items import `cn` and do not install it | `npx shadcn@latest add @assistant-ui/utils` |
+| Type errors about `asChild` or `render` on a button, tooltip or dialog | Elements and `components/ui` have different flavors | Add the `registries` entry, then add the elements again with `--overwrite` |
+| Right markup, no colors or spacing | Tailwind v4 or the shadcn theme variables are missing from the global stylesheet | Run `npx shadcn@latest init`, or copy the theme block from another shadcn app |
+| Panels open without animation, streaming labels do not shimmer | The CSS part of the install is missing, for example after copying a file by hand | Add the item again. It writes `@import "tw-shimmer"`, the `data-open` variants and the collapsible keyframes |
+| An error about a missing provider or scope | A `.aui` file is outside `AssistantRuntimeProvider` | Move it inside, or use the standalone twin |
+| `useSidebar must be used within a SidebarProvider.` | `ThreadListSidebar` uses shadcn's sidebar | Wrap the layout in `SidebarProvider` |
+| Messages lose state or flicker when the parent renders | Slot components are created during render | Move the `components` object to module scope |
+| The page scrolls instead of the chat, or the composer is off screen | A parent of `Thread` has no height | Use `h-dvh` on the outer element and `min-h-0 flex-1` in flex columns |
 
-**Thread re-renders every message on each parent render**
-- The `components` prop object was created inline. Hoist it to module scope or `useMemo`.
+## References
 
-**A `.aui` element throws about a missing provider**
-- It must be a descendant of `AssistantRuntimeProvider` (or an `AuiProvider` whose config supplies the scope it reads). Standalone elements have no such requirement.
+- [catalog.md](./references/catalog.md): find the item, file and export for a need. Every registry item is listed once
+- [aui-elements.md](./references/aui-elements.md): runtime-connected files, all `Thread` slots, thread list, modal, tool fallback, model selector, tasks, voice
+- [standalone-elements.md](./references/standalone-elements.md): rules shared by all standalone elements, and rendering one from a tool call or an approval
+- [standalone-messages.md](./references/standalone-messages.md): usage of reasoning, message and error elements
+- [standalone-tools.md](./references/standalone-tools.md): usage of tool call, terminal, diff and permission elements
+- [standalone-knowledge.md](./references/standalone-knowledge.md): usage of search, source, citation, image and map elements
+- [standalone-output.md](./references/standalone-output.md): usage of table, chart, media, diagram and report elements
+- [standalone-agents.md](./references/standalone-agents.md): usage of plan, task, approval, question, trace and cost elements
+- [standalone-thread.md](./references/standalone-thread.md): usage of composer, voice, chat screen, search and settings elements
+- [utilities.md](./references/utilities.md): `tw-shimmer`, `heat-graph`, `safe-content-frame` and coding agent transcripts
 
-**Registry item not found**
-- Runtime-connected and renderer items use the short name (`thread`, `markdown-text`); standalone items are prefixed (`elements-agent-plan`). The [catalog](./references/catalog.md) lists the exact item per element.
+## Related skills
 
-## Related Skills
-
-- [primitives](../primitives/SKILL.md) -- the unstyled building blocks the `.aui` elements compose
-- [setup](../setup/SKILL.md) -- `create`, `init`, and the rest of the CLI
-- [tools](../tools/SKILL.md) -- toolkit `render` entries that replace `ToolFallback` per tool
-- [generative-ui](../generative-ui/SKILL.md) -- the `generative-ui` renderer and the component vocabulary
-- [markdown](../markdown/SKILL.md) -- `markdown-text`, `shiki-highlighter`, `syntax-highlighter`, `mermaid-diagram`
-- [thread-list](../thread-list/SKILL.md) -- `thread-list`, `threadlist-sidebar`, `thread-search`, `conversation-map`
+- [setup](../setup/SKILL.md): first install and the runtime for your backend
+- [primitives](../primitives/SKILL.md): unstyled parts, when the layout itself is different
+- [tools](../tools/SKILL.md): define the tools whose UI you render
+- [update](../update/SKILL.md): move an older project, copied files included, to this release

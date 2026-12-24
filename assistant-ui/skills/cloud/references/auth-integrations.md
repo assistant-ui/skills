@@ -1,32 +1,304 @@
-# Auth Integrations
+# Auth integrations
 
-Two paths exist for auth. With AssistantCloud, the cloud handles the JWT exchange and gives you workspace-scoped threads with no database code; see [authorization.md](./authorization.md) for the direct provider integrations and the backend token endpoint. Without AssistantCloud, you gate your own routes and scope every query against the signed-in user's id, pairing with a database-backed `RemoteThreadListAdapter` (see [../../thread-list/SKILL.md](../../thread-list/SKILL.md)). The sections below cover that non-cloud path for Auth.js (next-auth), Clerk, and better-auth, then show how to pair AssistantCloud with a backend token endpoint when you need custom workspace logic.
+Code for each auth provider. The first part connects a provider to Assistant Cloud. The last part is for apps that keep threads in their own database and only need the provider to protect their routes.
 
-## Contents
-
-- [Auth.js (next-auth)](#authjs-next-auth)
+- [Pick the path](#pick-the-path)
+- [Shared component](#shared-component)
 - [Clerk](#clerk)
-- [better-auth](#better-auth)
-- [Pairing AssistantCloud with a backend token endpoint](#pairing-assistantcloud-with-a-backend-token-endpoint)
-- [Verify](#verify)
+- [Auth0](#auth0)
+- [Supabase](#supabase)
+- [Firebase](#firebase)
+- [Better Auth](#better-auth)
+- [Auth.js](#authjs)
+- [Protect the chat route](#protect-the-chat-route)
+- [Without Cloud](#without-cloud)
 
-## Auth.js (next-auth)
+## Pick the path
 
-[Auth.js](https://authjs.dev/) (formerly NextAuth) is the dominant OSS auth library in the Next.js ecosystem. This section is the non-cloud path: session-cookie auth, a server-side `auth()` check on the API route, and per-user scoping on a custom thread list.
+| Provider | Private chats | Organization workspaces |
+| --- | --- | --- |
+| Clerk | Auth rule with a JWT template | Token endpoint |
+| Auth0 | Auth rule with an API audience | Token endpoint |
+| Supabase | Token endpoint, or an auth rule if the project signs with RS256 | Token endpoint |
+| Firebase | Auth rule | Token endpoint |
+| Better Auth, Auth.js, own sessions | Token endpoint | Token endpoint |
 
-Auth.js v5 does not put a stable `id` on `session.user` by default; only `email`, `name`, and `image` are exposed. Add `jwt`/`session` callbacks so the scoping queries below don't all run with `userId: undefined`:
+An auth rule needs no server code. [authorization](./authorization.md) explains rules, workspaces and why the rule path cannot serve organizations.
+
+## Shared component
+
+Every recipe below renders this component once the provider knows who is signed in. The `key` in each recipe mounts a new client and runtime for each user.
+
+```tsx title="components/cloud-chat.tsx"
+"use client";
+
+import { useState } from "react";
+import { AssistantCloud, AssistantRuntimeProvider } from "@assistant-ui/react";
+import { useChatRuntime } from "@assistant-ui/ai-sdk";
+import { Thread } from "@/components/assistant-ui/elements/thread.aui";
+import { ThreadList } from "@/components/assistant-ui/elements/thread-list.aui";
+
+export function CloudChat({
+  getToken,
+}: {
+  getToken: () => Promise<string | null>;
+}) {
+  const [cloud] = useState(
+    () =>
+      new AssistantCloud({
+        baseUrl: process.env.NEXT_PUBLIC_ASSISTANT_BASE_URL!,
+        authToken: getToken,
+      }),
+  );
+  const runtime = useChatRuntime({ cloud });
+
+  return (
+    <AssistantRuntimeProvider runtime={runtime}>
+      <div className="grid h-dvh grid-cols-[240px_1fr]">
+        <ThreadList />
+        <Thread />
+      </div>
+    </AssistantRuntimeProvider>
+  );
+}
+```
+
+The client keeps the first `getToken` it receives, so an inline arrow function is fine here.
+
+## Clerk
+
+1. In Clerk, create a JWT template named `assistant-ui` with the claims `{ "aud": "assistant-ui" }`.
+2. In Cloud, add an auth rule with the template's issuer and JWKS endpoint, and the audience `assistant-ui`.
+
+```tsx title="app/chat/page.tsx"
+"use client";
+
+import { useAuth } from "@clerk/nextjs";
+import { CloudChat } from "@/components/cloud-chat";
+
+export default function ChatPage() {
+  const { userId, getToken } = useAuth();
+  if (!userId) return null;
+
+  return (
+    <CloudChat
+      key={userId}
+      getToken={() => getToken({ template: "assistant-ui" })}
+    />
+  );
+}
+```
+
+`userId` is `undefined` while Clerk loads and `null` when signed out, so the check covers both. The rule path ignores Clerk organizations: a user sees the same threads in all of them. For a list per organization, mint the token on the server and key the component with the organization too:
+
+```ts title="app/api/assistant-ui-token/route.ts"
+import { AssistantCloud } from "assistant-cloud";
+import { auth } from "@clerk/nextjs/server";
+
+export async function POST() {
+  const { userId, orgId } = await auth();
+  if (!userId) return new Response("Unauthorized", { status: 401 });
+
+  const cloud = new AssistantCloud({
+    apiKey: process.env.ASSISTANT_API_KEY!,
+    userId,
+    workspaceId: orgId ? `${orgId}_${userId}` : userId,
+  });
+  const { token } = await cloud.auth.tokens.create();
+  return new Response(token);
+}
+```
+
+Then pass `` key={`${orgId ?? ""}:${userId}`} `` and `getToken={getCloudToken}`, with `getCloudToken` from [authorization](./authorization.md#token-endpoint).
+
+## Auth0
+
+Add an auth rule with your Auth0 issuer (it ends in `/`), the JWKS endpoint `https://<tenant>/.well-known/jwks.json`, and your API identifier as the audience. Set the same identifier as `authorizationParams.audience` on `Auth0Provider`. Without an audience Auth0 returns an opaque token, and the client fails with `Unable to determine the token expiry`.
+
+```tsx title="app/chat/page.tsx"
+"use client";
+
+import { useAuth0 } from "@auth0/auth0-react";
+import { CloudChat } from "@/components/cloud-chat";
+
+export default function ChatPage() {
+  const { user, getAccessTokenSilently } = useAuth0();
+  if (!user?.sub) return null;
+
+  return <CloudChat key={user.sub} getToken={() => getAccessTokenSilently()} />;
+}
+```
+
+## Supabase
+
+Cloud accepts only RS256, while Supabase recommends ES256 signing keys and older projects share an HS256 secret. Check the project's JWT signing key first. Anything but RS256 is refused with `JWT token algorithm is not valid` and needs [the server route below](#supabase-without-rs256).
+
+For an RS256 project, the auth rule takes the issuer `https://<project-ref>.supabase.co/auth/v1` and the JWKS endpoint `https://<project-ref>.supabase.co/auth/v1/.well-known/jwks.json`.
+
+```ts title="lib/supabase.ts"
+import { createClient } from "@supabase/supabase-js";
+
+export const supabase = createClient(
+  process.env.NEXT_PUBLIC_SUPABASE_URL!,
+  process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY!,
+);
+```
+
+```tsx title="app/chat/page.tsx"
+"use client";
+
+import { useEffect, useState } from "react";
+import { CloudChat } from "@/components/cloud-chat";
+import { supabase } from "@/lib/supabase";
+
+export default function ChatPage() {
+  const [userId, setUserId] = useState<string>();
+
+  useEffect(() => {
+    const { data } = supabase.auth.onAuthStateChange((_event, session) =>
+      setUserId(session?.user.id),
+    );
+    return () => data.subscription.unsubscribe();
+  }, []);
+
+  if (!userId) return null;
+  return (
+    <CloudChat
+      key={userId}
+      getToken={async () => {
+        const { data } = await supabase.auth.getSession();
+        return data.session?.user.id === userId
+          ? data.session.access_token
+          : null;
+      }}
+    />
+  );
+}
+```
+
+`onAuthStateChange` reports the stored session as soon as it is subscribed. The id check keeps a chat that is still unmounting from sending the next user's token.
+
+### Supabase without RS256
+
+Exchange the Supabase token for a Cloud token on the server, and skip the auth rule:
+
+```ts title="app/api/assistant-ui-token/route.ts"
+import { AssistantCloud } from "assistant-cloud";
+import { supabase } from "@/lib/supabase";
+
+export async function POST(req: Request) {
+  const jwt = req.headers.get("authorization")?.replace(/^Bearer /, "");
+  if (!jwt) return new Response("Unauthorized", { status: 401 });
+
+  const { data } = await supabase.auth.getUser(jwt);
+  if (!data.user) return new Response("Unauthorized", { status: 401 });
+
+  const cloud = new AssistantCloud({
+    apiKey: process.env.ASSISTANT_API_KEY!,
+    userId: data.user.id,
+    workspaceId: data.user.id,
+  });
+  const { token } = await cloud.auth.tokens.create();
+  return new Response(token);
+}
+```
+
+In `getToken`, post the access token to this route instead of returning it:
+
+```ts title="lib/cloud-token.ts"
+import { supabase } from "@/lib/supabase";
+
+export async function getCloudToken(userId: string): Promise<string | null> {
+  const { data } = await supabase.auth.getSession();
+  if (data.session?.user.id !== userId) return null;
+  const response = await fetch("/api/assistant-ui-token", {
+    method: "POST",
+    headers: { Authorization: `Bearer ${data.session.access_token}` },
+  });
+  return response.ok ? response.text() : null;
+}
+```
+
+## Firebase
+
+The rule takes the issuer `https://securetoken.google.com/<project-id>`, the audience `<project-id>`, and the JWKS endpoint `https://www.googleapis.com/service_accounts/v1/jwk/securetoken@system.gserviceaccount.com`.
+
+```tsx title="app/chat/page.tsx"
+"use client";
+
+import { useEffect, useState } from "react";
+import { onAuthStateChanged, type User } from "firebase/auth";
+import { CloudChat } from "@/components/cloud-chat";
+import { auth } from "@/lib/firebase";
+
+export default function ChatPage() {
+  const [user, setUser] = useState<User | null>(null);
+  useEffect(() => onAuthStateChanged(auth, setUser), []);
+
+  if (!user) return null;
+  return <CloudChat key={user.uid} getToken={() => user.getIdToken()} />;
+}
+```
+
+`@/lib/firebase` exports the app's `getAuth(...)` instance. `getIdToken()` refreshes the token when it is about to expire.
+
+## Better Auth
+
+Better Auth uses cookie sessions, so mint the token on the server.
+
+```ts title="app/api/assistant-ui-token/route.ts"
+import { headers } from "next/headers";
+import { AssistantCloud } from "assistant-cloud";
+import { auth } from "@/lib/auth";
+
+export async function POST() {
+  const session = await auth.api.getSession({ headers: await headers() });
+  if (!session) return new Response("Unauthorized", { status: 401 });
+
+  const cloud = new AssistantCloud({
+    apiKey: process.env.ASSISTANT_API_KEY!,
+    userId: session.user.id,
+    workspaceId: session.user.id,
+  });
+  const { token } = await cloud.auth.tokens.create();
+  return new Response(token);
+}
+```
+
+```tsx title="app/chat/page.tsx"
+"use client";
+
+import { createAuthClient } from "better-auth/react";
+import { CloudChat } from "@/components/cloud-chat";
+import { getCloudToken } from "@/lib/cloud-token";
+
+const authClient = createAuthClient();
+
+export default function ChatPage() {
+  const { data: session } = authClient.useSession();
+  if (!session) return null;
+
+  return <CloudChat key={session.user.id} getToken={getCloudToken} />;
+}
+```
+
+## Auth.js
+
+Version 5 installs as `next-auth@beta`. It needs one more step than Better Auth, because by default the session has no user id. The usual fix, copying `user.id`, is only safe with a database adapter. Without one, Auth.js makes up a new `user.id` at every OAuth sign-in, and the user would find an empty thread list each time. Use the provider's account id then:
 
 ```ts title="auth.ts"
 import NextAuth from "next-auth";
+import GitHub from "next-auth/providers/github";
 
 export const { handlers, signIn, signOut, auth } = NextAuth({
-  providers: [/* your providers */],
+  providers: [GitHub],
   callbacks: {
-    async jwt({ token, user }) {
-      if (user) token.id = user.id;
+    jwt({ token, account }) {
+      if (account)
+        token.id = `${account.provider}:${account.providerAccountId}`;
       return token;
     },
-    async session({ session, token }) {
+    session({ session, token }) {
       if (token.id) session.user.id = token.id as string;
       return session;
     },
@@ -34,273 +306,68 @@ export const { handlers, signIn, signOut, auth } = NextAuth({
 });
 ```
 
-With the database session strategy, use a single `session` callback that copies from the `user` argument (`session.user.id = user.id`) instead of the `jwt`/`session` pair above.
+`account` is set only at sign-in, so anyone who signed in before you added these callbacks has no id until they sign out and in again. Do not store the id in `token.sub`: Auth.js already puts the random `user.id` there, and older sessions would save threads under it.
 
-Gate the chat route, returning 401 before the model call so unauthenticated traffic never burns provider credits:
+With a database adapter, `user.id` is the id of the stored user and stays the same. The adapter also changes the default to database sessions:
 
-```ts title="app/api/chat/route.ts"
-import { auth } from "@/auth";
-import { openai } from "@ai-sdk/openai";
-import { streamText, convertToModelMessages } from "ai";
-import type { UIMessage } from "ai";
-
-export async function POST(req: Request) {
-  const session = await auth();
-  if (!session?.user) return new Response("Unauthorized", { status: 401 });
-
-  const { messages }: { messages: UIMessage[] } = await req.json();
-  const result = streamText({
-    model: openai("gpt-5.6-luna"),
-    messages: await convertToModelMessages(messages),
-  });
-  return result.toUIMessageStreamResponse();
-}
-```
-
-Scope every thread endpoint by `session.user.id` (apply the same check to `POST`, `PATCH`, and `DELETE`):
-
-```ts title="app/api/threads/route.ts"
-import { auth } from "@/auth";
-import { db } from "@/db";
-import { threads } from "@/db/schema";
-import { eq, desc } from "drizzle-orm";
-
-export async function GET() {
-  const session = await auth();
-  if (!session?.user) return new Response(null, { status: 401 });
-
-  const rows = await db.select().from(threads)
-    .where(eq(threads.userId, session.user.id))
-    .orderBy(desc(threads.updatedAt));
-  return Response.json(rows);
-}
-```
-
-The first render of the runtime provider may run before `auth()` resolves on the client, leaving the thread list empty until a refresh. Wrap the root layout in `<SessionProvider>` once, then reload on the transition:
-
-```tsx title="app/components/ReloadOnAuth.tsx"
-"use client";
-
-import { useAui } from "@assistant-ui/react";
-import { useSession } from "next-auth/react";
-import { useEffect } from "react";
-
-export function ReloadOnAuth() {
-  const aui = useAui();
-  const { status, data } = useSession();
-  useEffect(() => {
-    if (status === "authenticated") aui.threads.reload();
-  }, [status, data?.user?.id]);
-  return null;
-}
-```
-
-`reload()` discards in-flight responses from superseded calls, so it is safe on every auth transition. Same-origin cookies travel automatically; split the API onto another host and you need `credentials: "include"` plus CORS.
-
-## Clerk
-
-[Clerk](https://clerk.com/) integrates with Next.js through `@clerk/nextjs`. This section assumes `<ClerkProvider>` and `clerkMiddleware()` are already in place; it covers the non-cloud path only.
-
-```ts title="app/api/chat/route.ts"
-import { auth } from "@clerk/nextjs/server";
-import { openai } from "@ai-sdk/openai";
-import { streamText, convertToModelMessages } from "ai";
-import type { UIMessage } from "ai";
-
-export async function POST(req: Request) {
-  const { userId } = await auth();
-  if (!userId) return new Response("Unauthorized", { status: 401 });
-
-  const { messages }: { messages: UIMessage[] } = await req.json();
-  const result = streamText({
-    model: openai("gpt-5.6-luna"),
-    messages: await convertToModelMessages(messages),
-  });
-  return result.toUIMessageStreamResponse();
-}
-```
-
-`auth()` returns `userId` directly, so thread endpoints scope without callback configuration:
-
-```ts title="app/api/threads/route.ts"
-import { auth } from "@clerk/nextjs/server";
-import { db } from "@/db";
-import { threads } from "@/db/schema";
-import { eq, desc } from "drizzle-orm";
-
-export async function GET() {
-  const { userId } = await auth();
-  if (!userId) return new Response(null, { status: 401 });
-
-  const rows = await db.select().from(threads)
-    .where(eq(threads.userId, userId))
-    .orderBy(desc(threads.updatedAt));
-  return Response.json(rows);
-}
-```
-
-For Clerk Orgs, pull `orgId` alongside `userId` and combine them as a stable workspace key:
-
-```ts
-import { and, eq } from "drizzle-orm";
-
-const { userId, orgId } = await auth();
-if (!userId) return new Response(null, { status: 401 });
-
-const rows = await db.select().from(threads).where(
-  orgId ? and(eq(threads.orgId, orgId), eq(threads.userId, userId)) : eq(threads.userId, userId),
-);
-```
-
-Reload the thread list once Clerk resolves the user on the client:
-
-```tsx title="app/components/ReloadOnAuth.tsx"
-"use client";
-
-import { useAui } from "@assistant-ui/react";
-import { useUser } from "@clerk/nextjs";
-import { useEffect } from "react";
-
-export function ReloadOnAuth() {
-  const aui = useAui();
-  const { isLoaded, isSignedIn, user } = useUser();
-  useEffect(() => {
-    if (isLoaded && isSignedIn) aui.threads.reload();
-  }, [isLoaded, isSignedIn, user?.id]);
-  return null;
-}
-```
-
-Mount it inside `<AssistantRuntimeProvider>`; it is safe on every transition (sign in, sign out, org switch) since `reload()` discards superseded responses. If you use AssistantCloud instead, prefer its [Clerk JWT template integration](./authorization.md#clerk) over building the thread persistence yourself.
-
-## better-auth
-
-[better-auth](https://www.better-auth.com/) owns the session, user table, and cookie end to end, so `session.user.id` is populated with no callback configuration. This section covers pairing it with a custom, non-cloud thread list.
-
-Mount its catch-all handler:
-
-```ts title="app/api/auth/[...all]/route.ts"
-import { auth } from "@/auth";
-import { toNextJsHandler } from "better-auth/next-js";
-
-export const { GET, POST } = toNextJsHandler(auth);
-```
-
-Gate the chat route with `auth.api.getSession`, which reads the session cookie off the request headers:
-
-```ts title="app/api/chat/route.ts"
-import { auth } from "@/auth";
-import { headers } from "next/headers";
-import { openai } from "@ai-sdk/openai";
-import { streamText, convertToModelMessages } from "ai";
-import type { UIMessage } from "ai";
-
-export async function POST(req: Request) {
-  const session = await auth.api.getSession({ headers: await headers() });
-  if (!session) return new Response("Unauthorized", { status: 401 });
-
-  const { messages }: { messages: UIMessage[] } = await req.json();
-  const result = streamText({
-    model: openai("gpt-5.6-luna"),
-    messages: await convertToModelMessages(messages),
-  });
-  return result.toUIMessageStreamResponse();
-}
-```
-
-`headers()` from `next/headers` must be awaited. Scope thread endpoints the same way:
-
-```ts title="app/api/threads/route.ts"
-import { auth } from "@/auth";
-import { headers } from "next/headers";
-import { db } from "@/db";
-import { threads } from "@/db/schema";
-import { eq, desc } from "drizzle-orm";
-
-export async function GET() {
-  const session = await auth.api.getSession({ headers: await headers() });
-  if (!session) return new Response(null, { status: 401 });
-
-  const rows = await db.select().from(threads)
-    .where(eq(threads.userId, session.user.id))
-    .orderBy(desc(threads.updatedAt));
-  return Response.json(rows);
-}
-```
-
-Create the React client once, in a shared module:
-
-```ts title="lib/auth-client.ts"
-import { createAuthClient } from "better-auth/react";
-
-export const authClient = createAuthClient();
-```
-
-Then reload the thread list on sign-in:
-
-```tsx title="app/components/ReloadOnAuth.tsx"
-"use client";
-
-import { useAui } from "@assistant-ui/react";
-import { authClient } from "@/lib/auth-client";
-import { useEffect } from "react";
-
-export function ReloadOnAuth() {
-  const aui = useAui();
-  const { data: session, isPending } = authClient.useSession();
-  useEffect(() => {
-    if (!isPending && session) aui.threads.reload();
-  }, [isPending, session?.user?.id]);
-  return null;
-}
-```
-
-To pair AssistantCloud with better-auth instead of a custom thread list, use the [backend token endpoint](#pairing-assistantcloud-with-a-backend-token-endpoint) below: resolve `session.user.id` server-side and mint the Cloud token with that id as `userId`.
-
-## Pairing AssistantCloud with a backend token endpoint
-
-Use this when you want Cloud-managed threads but need custom workspace logic, for example deriving the workspace from better-auth's `session.user.id` or Clerk's `orgId`. Resolve the user server-side, compute a `workspaceId`, mint a token with the API-key client, and return it.
+- Database sessions: replace both callbacks with `session({ session, user }) { session.user.id = user.id; return session; }`.
+- JWT sessions: set `session: { strategy: "jwt" }` and use `if (user) token.id = user.id` in the `jwt` callback.
 
 ```ts title="app/api/assistant-ui-token/route.ts"
 import { AssistantCloud } from "assistant-cloud";
-import { auth } from "@clerk/nextjs/server"; // or auth.api.getSession for better-auth
+import { auth } from "@/auth";
 
-export const POST = async (req: Request) => {
-  const { userId, orgId } = await auth();
+export async function POST() {
+  const session = await auth();
+  const userId = session?.user?.id;
   if (!userId) return new Response("Unauthorized", { status: 401 });
 
-  const workspaceId = orgId ? `${orgId}_${userId}` : userId;
-
-  const assistantCloud = new AssistantCloud({
+  const cloud = new AssistantCloud({
     apiKey: process.env.ASSISTANT_API_KEY!,
     userId,
-    workspaceId,
+    workspaceId: userId,
   });
-
-  const { token } = await assistantCloud.auth.tokens.create();
+  const { token } = await cloud.auth.tokens.create();
   return new Response(token);
-};
+}
 ```
 
-```tsx title="app/chat/page.tsx"
-import { AssistantCloud } from "@assistant-ui/react";
-import { useChatRuntime } from "@assistant-ui/ai-sdk";
+In the page, read `const { data: session } = useSession()` from `next-auth/react` under a `SessionProvider`, and render `<CloudChat key={session.user.id} getToken={getCloudToken} />` once `session?.user?.id` is set.
 
-const cloud = new AssistantCloud({
-  baseUrl: process.env.NEXT_PUBLIC_ASSISTANT_BASE_URL!,
-  authToken: () => fetch("/api/assistant-ui-token", { method: "POST" }).then((r) => r.text()),
-});
+## Protect the chat route
 
-const runtime = useChatRuntime({ cloud });
+Cloud credentials protect the stored threads, not your model key. Check the session at the top of `app/api/chat/route.ts`, before the model call:
+
+| Provider | Check |
+| --- | --- |
+| Clerk | `const { userId } = await auth()` from `@clerk/nextjs/server` |
+| Better Auth | `await auth.api.getSession({ headers: await headers() })` |
+| Auth.js | `(await auth())?.user` |
+| Auth0, Supabase, Firebase | Send the token in the transport's `headers` and verify it with the provider's server SDK |
+
+Answer 401 when there is no session.
+
+## Without Cloud
+
+When threads live in your own database, the provider has two jobs: the check above on every `/api/threads` route, and a filter by user id in every query. Verify the owner before each update and delete as well. The storage itself is a `RemoteThreadListAdapter`, covered in [thread-list](../../thread-list/references/remote-adapter.md).
+
+The list may load before the provider knows the user. Reload it when the user changes, with a component inside `AssistantRuntimeProvider`:
+
+```tsx title="components/reload-on-auth.tsx"
+"use client";
+
+import { useEffect } from "react";
+import { useAui } from "@assistant-ui/react";
+
+export function ReloadOnAuth({ userId }: { userId: string | undefined }) {
+  const aui = useAui();
+  useEffect(() => {
+    if (userId) void aui.threads.reload();
+  }, [aui, userId]);
+  return null;
+}
 ```
 
-For better-auth, swap the `auth()` call for `await auth.api.getSession({ headers: await headers() })` and read `session.user.id`. Personal chats use `userId` alone as the workspace; org or project apps combine ids (`orgId_userId`, `projectId_userId`).
+`reload()` against the same adapter object keeps the open thread. To drop the previous user's threads as well, give the runtime component `key={userId}`, as in the Cloud recipes.
 
-## Verify
-
-- `/api/chat` returns `200` when authenticated and `401` when not.
-- `/api/threads` (or the equivalent cloud call) returns only the current user's threads.
-- A second user (incognito tab, different account) sees a different thread list.
-- Signing out and back in does not show the previous user's threads even briefly; if it does, `ReloadOnAuth` is not mounted or is watching the wrong session field.
-- For Clerk Orgs, switching the active organization in `<OrganizationSwitcher>` triggers a reload when `orgId` is wired into the scoping.
-- The session cookie travels with same-origin fetches; split the API onto another host and you need `credentials: "include"` plus CORS.
+Guides: [Clerk](https://www.assistant-ui.com/docs/integrations/auth/clerk), [Better Auth](https://www.assistant-ui.com/docs/integrations/auth/better-auth), [Auth.js](https://www.assistant-ui.com/docs/integrations/auth/next-auth), and for Cloud, [Auth providers](https://www.assistant-ui.com/docs/cloud/auth-providers).

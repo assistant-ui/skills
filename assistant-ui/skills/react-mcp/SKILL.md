@@ -1,212 +1,193 @@
 ---
 name: react-mcp
-description: "Adds user managed browser MCP servers to assistant-ui with `@assistant-ui/react-mcp`. Use when mounting `McpManagerResource`, declaring `defineConnector` presets, persisting custom servers and OAuth state, composing `McpManagerPrimitive`, `McpServerPrimitive`, `McpAddFormPrimitive`, or `McpElicitationPrimitive`, handling an OAuth callback, browsing MCP resources, or diagnosing missing server tools, connection failures, and OAuth redirects. This covers end user chosen servers, not application owned backend MCP tools. For those use tools; for the chat runtime use runtime; for the copied dialog use elements."
+description: "Lets end users connect, sign in to and remove MCP servers from inside an assistant-ui app, with the browser-side client in @assistant-ui/react-mcp. Use when mounting McpManagerResource, declaring defineConnector presets, storing servers and tokens, building the OAuth callback page, rendering McpConfigDialog or the McpServerPrimitive, McpAddFormPrimitive and McpElicitationPrimitive parts, or debugging connections, approvals and tools that never reach the model. For MCP servers the developer picks and the backend calls, use tools; for the chat runtime itself, use setup."
 license: MIT
 ---
 
-# assistant-ui React MCP
+# User-managed MCP servers
 
-**Always consult [assistant-ui.com/llms.txt](https://www.assistant-ui.com/llms.txt) for the latest API.**
+`@assistant-ui/react-mcp` runs an MCP client in the browser. Users connect servers, and each connected server's tools join the chat as frontend tools.
 
-`@assistant-ui/react-mcp` lets users connect preset or custom Streamable HTTP MCP servers in the browser. The manager persists server and auth state, exposes connection state to primitives, and registers each connected tool into `modelContext` as a frontend tool named `serverId__toolName`.
+Written for the 0.16 release line. If the project has other versions installed, trust the types in its node_modules, then the docs: add .mdx to any docs URL for Markdown, or start at [llms.txt](https://www.assistant-ui.com/llms.txt).
 
-## References
+## Is this the right side?
 
-- [./references/setup.md](./references/setup.md) -- manager configuration, storage, state, imperative methods, and resource reads
-- [./references/ui.md](./references/ui.md) -- the copied configuration dialog and every manager, server, and add form primitive
-- [./references/oauth.md](./references/oauth.md) -- auth shapes, OAuth callback handling, CIMD, and connection states
+| | User-managed (this skill) | Server-side ([tools](../tools/SKILL.md)) |
+| --- | --- | --- |
+| Who picks the server | the end user | you |
+| Where the client runs | the browser | your route |
+| Credentials | the user's own, held by the browser | yours, in server environment variables |
+| Transports | Streamable HTTP | HTTP, SSE, stdio |
+| The server must | allow your origin with CORS | be reachable from your backend |
+| Approval | asks before each call by default | `toolApproval` in the route |
 
-## Mount the manager
+Use the server side for a fixed set of servers with your own keys. A token in a connector's config ships to every visitor. An app can use both.
 
-Declare fixed connectors with `defineConnector`, then extend the nearest `aui` scope with a config. `connectionTimeout` is a manager default in milliseconds. A connector or custom server can override it for its own connect and `listTools()` readiness flow.
+## Set it up
 
-```tsx
+This continues from an app with a chat route and the `Thread` element.
+
+### 1. Install the package and the dialog
+
+```bash
+npm install @assistant-ui/react-mcp
+npx shadcn@latest add @assistant-ui/mcp-config
+```
+
+The command needs the `@assistant-ui` entry in `components.json`, or a Base UI project gets the Radix version; see [elements](../elements/SKILL.md#install).
+
+### 2. Mount the manager next to the runtime
+
+```tsx title="app/providers.tsx"
 "use client";
 
 import type { ReactNode } from "react";
-import { AuiConfig, AuiProvider, useAui } from "@assistant-ui/react";
-import { McpManagerResource, defineConnector } from "@assistant-ui/react-mcp";
+import { AssistantRuntimeProvider, AuiConfig } from "@assistant-ui/react";
+import { useChatRuntime } from "@assistant-ui/ai-sdk";
+import { defineConnector, McpManagerResource } from "@assistant-ui/react-mcp";
+import { lastAssistantMessageIsCompleteWithToolCalls } from "ai";
 
 const connectors = [
   defineConnector({
-    id: "linear",
-    name: "Linear",
-    url: "https://mcp.linear.app",
+    id: "issues",
+    name: "Issue tracker",
+    url: "https://mcp.example.com/mcp",
     auth: { type: "oauth", scopes: ["read"] },
-    icon: "/icons/linear.svg",
-  }),
-  defineConnector({
-    id: "weather",
-    name: "Weather",
-    url: "https://mcp.example.com/weather",
-    auth: { type: "none" },
-    connectionTimeout: 10_000,
   }),
 ];
 
 export function Providers({ children }: { children: ReactNode }) {
-  const aui = useAui();
-  const config = AuiConfig({
-    mcp: McpManagerResource({
-      connectors,
-      connectionTimeout: 15_000,
-    }),
-  });
-
-  return (
-    <AuiProvider extends={aui} config={config}>
-      {children}
-    </AuiProvider>
-  );
-}
-```
-
-Connectors are application presets and cannot be removed. A custom server is user supplied through `McpAddFormPrimitive` or `aui.mcp.addCustomServer(...)`. Both kinds share state, storage, elicitation, and the tool registration path. See [setup](./references/setup.md) for manager options and storage lifetime rules.
-
-## Continue after frontend tool calls
-
-The manager registers connected tools automatically. A chat runtime still needs to send completed frontend tool results to the route so the model can continue.
-
-```tsx
-"use client";
-
-import type { ReactNode } from "react";
-import { lastAssistantMessageIsCompleteWithToolCalls } from "ai";
-import { AssistantRuntimeProvider } from "@assistant-ui/react";
-import { useChatRuntime } from "@assistant-ui/ai-sdk";
-
-export function Chat({ children }: { children: ReactNode }) {
   const runtime = useChatRuntime({
     sendAutomaticallyWhen: lastAssistantMessageIsCompleteWithToolCalls,
   });
+  const config = AuiConfig({
+    mcp: McpManagerResource({ connectors, connectionTimeout: 15_000 }),
+  });
 
-  return <AssistantRuntimeProvider runtime={runtime}>{children}</AssistantRuntimeProvider>;
-}
-```
-
-If no chat runtime provides `modelContext`, the manager mounts a minimal one. Use `aui.mcp.server({ id }).callTool(...)` for a direct call in an event handler.
-
-## Use the configuration UI
-
-Install the styled dialog with `npx assistant-ui@latest add mcp-config`. It is a copied runtime connected element, so import it from `@/components/assistant-ui/elements/mcp-config.aui` and render it under the manager provider.
-
-```tsx
-import { McpConfigDialog } from "@/components/assistant-ui/elements/mcp-config.aui";
-
-export function ServerSettings() {
-  return <McpConfigDialog />;
-}
-```
-
-Pass an element as `children` to replace its default trigger. For a settings page, sidebar, or custom add flow, compose the headless primitives in [ui](./references/ui.md).
-
-## Render elicitation requests
-
-An MCP server can request structured input while a tool call is in flight. Render `Items` in the same `mcpServer` scope as the connected server. Set `elicitation: false` on a connector or custom server to opt it out of the protocol capability.
-
-```tsx
-import { McpElicitationPrimitive } from "@assistant-ui/react-mcp";
-
-type FieldSchema = {
-  type?: string;
-  enum?: readonly string[];
-};
-
-export function ElicitationRequests() {
   return (
-    <McpElicitationPrimitive.Items>
-      {() => (
-        <McpElicitationPrimitive.Root>
-          <McpElicitationPrimitive.Message />
-          <McpElicitationPrimitive.Error />
-          <McpElicitationPrimitive.Fields>
-            {({ name, schema, value, setValue }) => {
-              const field = schema as FieldSchema;
-              if (field.type === "boolean") {
-                return (
-                  <label>
-                    {name}
-                    <input
-                      type="checkbox"
-                      checked={value === true}
-                      onChange={(event) => setValue(event.target.checked)}
-                    />
-                  </label>
-                );
-              }
-              if (field.enum) {
-                return (
-                  <label>
-                    {name}
-                    <select
-                      value={typeof value === "string" ? value : ""}
-                      onChange={(event) => setValue(event.target.value)}
-                    >
-                      {!field.enum.includes("") && <option value="">Select {name}</option>}
-                      {field.enum.map((option) => (
-                        <option key={option} value={option}>
-                          {option}
-                        </option>
-                      ))}
-                    </select>
-                  </label>
-                );
-              }
-              return (
-                <label>
-                  {name}
-                  <input
-                    value={typeof value === "string" || typeof value === "number" ? String(value) : ""}
-                    onChange={(event) => setValue(event.target.value)}
-                  />
-                </label>
-              );
-            }}
-          </McpElicitationPrimitive.Fields>
-          <McpElicitationPrimitive.Accept>Submit</McpElicitationPrimitive.Accept>
-          <McpElicitationPrimitive.Decline>Decline</McpElicitationPrimitive.Decline>
-          <McpElicitationPrimitive.Cancel>Cancel</McpElicitationPrimitive.Cancel>
-        </McpElicitationPrimitive.Root>
-      )}
-    </McpElicitationPrimitive.Items>
+    <AssistantRuntimeProvider runtime={runtime} config={config}>
+      {children}
+    </AssistantRuntimeProvider>
   );
 }
 ```
 
-The render function receives a separate active request each time. Numeric strings are coerced when valid, while boolean fields must set a boolean. An empty string is unanswered unless the property allows it through an enum member or default, so render enum properties as a select. `Accept` remains disabled for missing required fields and invalid values.
+A connector is a preset that users can connect but not remove. Servers that users add themselves are custom servers. If the app has a toolkit, add `tools: Tools({ toolkit })` to the same `AuiConfig`.
 
-## v1 scope
+### 3. Forward the uploaded tools in the route
 
-This package ships tool listing and invocation, resource listing and reads, form elicitation, OAuth with PKCE and DCR, bearer and no auth, Streamable HTTP transport, and manual connect or disconnect. Prompts, sampling, automatic reconnect with backoff, persisted per tool enablement, per tool consent, and built in token encryption are deferred.
+```ts title="app/api/chat/route.ts"
+import { openai } from "@ai-sdk/openai";
+import { frontendTools, type FrontendTools } from "@assistant-ui/ai-sdk";
+import {
+  convertToModelMessages,
+  createUIMessageStreamResponse,
+  streamText,
+  toUIMessageStream,
+  type UIMessage,
+} from "ai";
 
-## Common Gotchas
+export async function POST(req: Request) {
+  const { messages, tools }: { messages: UIMessage[]; tools?: FrontendTools } =
+    await req.json();
 
-**Tools never reach the model**
+  const aiSDKTools = frontendTools(tools ?? {});
 
-- The server must be `connected`. Its tools are named `serverId__toolName`, not just the MCP tool name.
-- Configure `sendAutomaticallyWhen: lastAssistantMessageIsCompleteWithToolCalls` on `useChatRuntime` so completed frontend tool calls resume the model.
+  const result = streamText({
+    model: openai("gpt-6-luna"),
+    messages: await convertToModelMessages(messages, { tools: aiSDKTools }),
+    tools: aiSDKTools,
+    abortSignal: req.signal,
+  });
 
-**OAuth callback fails or never completes**
+  return createUIMessageStreamResponse({
+    stream: toUIMessageStream({ stream: result.stream }),
+  });
+}
+```
 
-- The callback route must exactly match `oauthRedirectUri` and render `McpOAuthCallback` beneath the manager provider.
-- A CIMD only authorization server without a registration endpoint needs a static OAuth `clientId`.
+A route that uses `AISDKToolkit` gets the same with `await aiToolkit.tools({ frontend: tools ?? {} })`.
 
-**Server state leaks across users or a storage swap loses records**
+### 4. Add the OAuth callback page
 
-- `McpLocalStorage()` is browser only and stores tokens in plain text. Use an HTTP only cookie backed `McpCustomStorage` for production auth state.
-- Do not swap `storage` for another user. Remount the manager because custom server records hydrate only once. See [storage identity](./references/setup.md#storage-and-scope-identity).
+```tsx title="app/mcp/callback/page.tsx"
+"use client";
 
-**An elicitation form stays blank**
+import { useRouter } from "next/navigation";
+import { McpOAuthCallback } from "@assistant-ui/react-mcp";
+import { Providers } from "../../providers";
 
-- `Items` renders nothing without pending requests and requires the matching server scope. Confirm that the server is connected and has not set `elicitation: false`.
+function Callback() {
+  const router = useRouter();
 
-**A resource browser stops after the first page**
+  return (
+    <McpOAuthCallback onComplete={() => router.replace("/")}>
+      {({ status, error }) => <p>{error ? error.message : status}</p>}
+    </McpOAuthCallback>
+  );
+}
 
-- Pass each returned `nextCursor` to `listResources({ cursor })` until it is absent, then call `readResource(uri)` for a selected item.
+export default function CallbackPage() {
+  return (
+    <Providers>
+      <Callback />
+    </Providers>
+  );
+}
+```
 
-## Related Skills
+### 5. Render the dialog
 
-- [tools](../tools/SKILL.md) -- developer owned frontend and backend tools that complement user managed MCP servers
-- [setup](../setup/SKILL.md) -- CLI setup and the `mcp` project template
-- [runtime](../runtime/SKILL.md) -- `useChatRuntime` and runtime provider configuration
-- [elements](../elements/SKILL.md) -- installing and modifying the copied `mcp-config` element
+```tsx title="app/page.tsx"
+import { McpConfigDialog } from "@/components/assistant-ui/elements/mcp-config.aui";
+import { Thread } from "@/components/assistant-ui/elements/thread.aui";
+import { Providers } from "./providers";
+
+export default function Page() {
+  return (
+    <Providers>
+      <main className="flex h-dvh flex-col">
+        <McpConfigDialog />
+        <div className="min-h-0 flex-1">
+          <Thread />
+        </div>
+      </main>
+    </Providers>
+  );
+}
+```
+
+## Rules
+
+- **Tool names.** The model sees `serverId__toolName`, or a hashed alias when that name is longer than 64 characters or has unusual characters. Never build the name by hand: use `getMcpToolName(serverId, toolName)`.
+- **Every call asks the user first.** The thread's default tool card shows Allow and Deny. Set `requireApproval: false` on a connector only when you trust the server. The prompt is a `human()` pause, so it needs a runtime that supports it. `LocalRuntime` does not.
+- **`aui.mcp.server({ id }).callTool()` does not ask.** Confirm with the user yourself where it matters.
+- **HTTPS is required** for `bearer` and `oauth` servers, except on loopback hosts such as `localhost`.
+- **Servers can ask for input.** Form elicitation is on by default, and the call waits until your UI answers. Render the form from [ui.md](./references/ui.md) or set `elicitation: false`.
+- **The default storage is `localStorage` in plain text.** Before production, read the storage part of [setup.md](./references/setup.md).
+
+SSE and stdio servers, prompts, sampling, automatic reconnects and per-tool switches are not supported.
+
+## Gotchas
+
+| Symptom | Cause and fix |
+| --- | --- |
+| Connected, but the model never calls the tools | The route ignores `tools` from the body |
+| A tool runs, then the chat stops | `sendAutomaticallyWhen` is missing |
+| The connection fails with a network error and a CORS message in the console | The MCP server does not allow your origin. Ask its owner, or call it from your backend with [tools](../tools/SKILL.md) |
+| A connector id error about `__` or duplicates | Ids must be unique and must not contain `__` |
+| `Different MCP tools map to the tool name` | Two servers' names collide and neither tool is registered. Change a connector id |
+| `You tried to define a tool with the name …, but it already exists.` | A toolkit entry uses the name of an MCP tool. Render it through `ToolFallback` instead, as in [ui.md](./references/ui.md) |
+| The browser agent can call these tools too | The app also uses WebMCP, whose default filter includes them. Filter them out |
+
+## References
+
+- [setup.md](./references/setup.md): connector and manager options, storage, switching users, state and methods, reading resources.
+- [oauth.md](./references/oauth.md): auth types, the sign-in flow, redirect addresses, static clients, connection states and error messages.
+- [ui.md](./references/ui.md): the dialog, your own server cards and add form, elicitation forms, custom tool cards.
+
+## Related skills
+
+- [tools](../tools/SKILL.md): your own tools, and MCP servers your backend calls.
+- [elements](../elements/SKILL.md): the `mcp-config` dialog and other copied components.
+- [setup](../setup/SKILL.md): the chat runtime and route this builds on.

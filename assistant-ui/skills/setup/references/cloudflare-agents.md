@@ -1,39 +1,53 @@
 # Cloudflare Agents
 
-[Cloudflare Agents](https://developers.cloudflare.com/agents/) runs stateful AI agents on Durable Objects at the edge, each with its own SQLite-backed history and a WebSocket channel. There is no `@assistant-ui/react-cloudflare-agents` package: `@cloudflare/ai-chat`'s `useAgentChat` returns a structural extension of AI SDK's `useChat`, so the existing [`useAISDKRuntime`](./ai-sdk.md) consumes it directly.
+[Cloudflare Agents](https://developers.cloudflare.com/agents/) runs each agent as a Durable Object with its own SQLite message history and a WebSocket to the browser. `useAgentChat` from `@cloudflare/ai-chat` returns the same shape as the AI SDK's `useChat`, so `useAISDKRuntime` accepts it and no adapter package is needed.
 
-## Contents
+Two projects are involved: a Worker that runs the agent, and your React app.
 
-- [Architecture](#architecture) | [Worker setup](#worker-setup) | [Frontend setup](#frontend-setup) | [Notes](#notes)
-
-## Architecture
-
-A Durable Object subclasses `AIChatAgent` (server half: message history, streaming, WebSocket). `useAgentChat` (client half) wraps that WebSocket and exposes the same `messages`/`sendMessage`/`regenerate`/`status`/`stop`/`setMessages`/`addToolOutput` surface as `useChat`, plus `clearHistory`, `isServerStreaming`, `isToolContinuation`. `useAISDKRuntime` reads exactly those AI SDK methods off whatever it's given, so feeding it `useAgentChat`'s return value yields a full runtime. `AssistantCloud` (via `useChatRuntime`, which builds its own `useChat`) is not compatible with this wiring; multi-thread needs a custom thread list around `useAISDKRuntime` instead (see [runtime](../../runtime/SKILL.md)).
-
-## Worker setup
+## Worker
 
 ```bash
 npm create cloudflare@latest my-agent -- --type=hello-world --ts
-npm install agents@0.12.4 @cloudflare/ai-chat@0.7.0 ai@latest @ai-sdk/openai@latest
+cd my-agent
+npm install agents @cloudflare/ai-chat ai @ai-sdk/react @ai-sdk/openai react zod
 ```
 
-Pin both Cloudflare packages to exact versions; they are pre-1.0 and ship breaking changes between minors.
-
 ```ts title="src/chat.ts"
-import { AIChatAgent } from "@cloudflare/ai-chat";
+import { AIChatAgent, type OnChatMessageOptions } from "@cloudflare/ai-chat";
 import { openai } from "@ai-sdk/openai";
-import { streamText, convertToModelMessages } from "ai";
+import {
+  convertToModelMessages,
+  createUIMessageStreamResponse,
+  isStepCount,
+  streamText,
+  toUIMessageStream,
+  type ToolSet,
+} from "ai";
 
-export type Env = { OPENAI_API_KEY: string; Chat: DurableObjectNamespace<Chat> };
+export type Env = {
+  OPENAI_API_KEY: string;
+  Chat: DurableObjectNamespace<Chat>;
+};
+
+const tools: ToolSet = {};
 
 export class Chat extends AIChatAgent<Env> {
-  async onChatMessage(onFinish: Parameters<typeof streamText>[0]["onFinish"]) {
-    return streamText({ model: openai("gpt-5.6-luna"), messages: await convertToModelMessages(this.messages), onFinish });
+  async onChatMessage(_onFinish: unknown, options?: OnChatMessageOptions) {
+    const result = streamText({
+      model: openai("gpt-6-luna"),
+      messages: await convertToModelMessages(this.messages, { tools }),
+      tools,
+      stopWhen: isStepCount(10),
+      abortSignal: options?.abortSignal,
+    });
+    return createUIMessageStreamResponse({
+      stream: toUIMessageStream({ stream: result.stream }),
+    });
   }
 }
 ```
 
-`this.messages` is this Durable Object instance's persisted history; each unique agent `name` from the client gets its own instance and log.
+`this.messages` is the stored history of this one agent instance; the class saves both sides of the conversation itself. With `nodejs_compat`, `openai` reads its key from the Worker's secrets through `process.env`. Return a `Response`, not the `streamText` result.
 
 ```ts title="src/index.ts"
 import { routeAgentRequest } from "agents";
@@ -41,71 +55,100 @@ import { Chat, type Env } from "./chat";
 
 export { Chat };
 
+// Replace with a check that this token may open this conversation.
+const mayOpen = async (token: string | null, chatId: string) =>
+  token === `dev-${chatId}`;
+
+const guard = async (request: Request, route: { name: string }) => {
+  const token = new URL(request.url).searchParams.get("token");
+  if (!(await mayOpen(token, route.name)))
+    return new Response("Unauthorized", { status: 401 });
+};
+
 export default {
   async fetch(request: Request, env: Env) {
-    return (await routeAgentRequest(request, env)) ?? new Response("Not found", { status: 404 });
+    const response = await routeAgentRequest(request, env, {
+      cors: {
+        "Access-Control-Allow-Origin": "http://localhost:3000",
+        "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+        "Access-Control-Allow-Headers": "Content-Type",
+      },
+      onBeforeConnect: guard,
+      onBeforeRequest: guard,
+    });
+    return response ?? new Response("Not found", { status: 404 });
   },
 } satisfies ExportedHandler<Env>;
 ```
 
-```jsonc title="wrangler.jsonc"
+```json title="wrangler.jsonc"
 {
   "name": "my-agent",
   "main": "src/index.ts",
-  "compatibility_date": "2026-01-01",
+  "compatibility_date": "2026-12-01",
   "compatibility_flags": ["nodejs_compat"],
-  "durable_objects": { "bindings": [{ "name": "Chat", "class_name": "Chat" }] },
-  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Chat"] }],
+  "durable_objects": {
+    "bindings": [{ "name": "Chat", "class_name": "Chat" }]
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Chat"] }]
 }
 ```
 
-`new_sqlite_classes` is required for the Durable Object to use SQLite storage. `routeAgentRequest` handles the WebSocket upgrade, agent lookup by URL path, and the `/get-messages` HTTP endpoint used for history rehydration.
+The class must be exported from the entry file, match `class_name`, and be listed under `new_sqlite_classes`. Put `OPENAI_API_KEY=...` in `.dev.vars` for `npx wrangler dev` (port 8787), and run `npx wrangler secret put OPENAI_API_KEY` before deploying.
 
-```sh title=".dev.vars"
-OPENAI_API_KEY=sk-...
-```
-
-```sh
-wrangler dev       # local, boots on http://localhost:8787
-wrangler secret put OPENAI_API_KEY   # before wrangler deploy
-```
-
-## Frontend setup
+## React app
 
 ```bash
-npx assistant-ui@latest create   # or init in an existing project
-npm install agents@0.12.4 @cloudflare/ai-chat@0.7.0
+npx shadcn@latest add @assistant-ui/thread
+npm install @assistant-ui/react @assistant-ui/ai-sdk agents @cloudflare/ai-chat ai @ai-sdk/react
 ```
 
 ```tsx title="app/assistant.tsx"
 "use client";
 
-import { useAgent } from "agents/react";
-import { useAgentChat } from "@cloudflare/ai-chat/react";
 import { AssistantRuntimeProvider } from "@assistant-ui/react";
 import { useAISDKRuntime } from "@assistant-ui/ai-sdk";
+import { useAgentChat } from "@cloudflare/ai-chat/react";
+import { useAgent } from "agents/react";
+import { Suspense } from "react";
 import { Thread } from "@/components/assistant-ui/elements/thread.aui";
 
-export const Assistant = () => {
-  const agent = useAgent({ agent: "Chat", name: "default", host: process.env.NEXT_PUBLIC_AGENT_HOST! });
+function Chat({ chatId, token }: { chatId: string; token: string }) {
+  const agent = useAgent({
+    agent: "Chat",
+    name: chatId,
+    host: process.env.NEXT_PUBLIC_AGENT_HOST!,
+    query: { token },
+  });
   const chat = useAgentChat({ agent });
   const runtime = useAISDKRuntime(chat);
+
   return (
     <AssistantRuntimeProvider runtime={runtime}>
-      <Thread />
+      <main className="h-dvh">
+        <Thread />
+      </main>
     </AssistantRuntimeProvider>
   );
-};
+}
+
+export function Assistant(props: { chatId: string; token: string }) {
+  return (
+    <Suspense fallback={null}>
+      <Chat key={props.chatId} {...props} />
+    </Suspense>
+  );
+}
 ```
 
-```sh title=".env.local"
-NEXT_PUBLIC_AGENT_HOST=http://localhost:8787
-```
+Set `NEXT_PUBLIC_AGENT_HOST=http://localhost:8787`, and delete the `app/api/chat` route if a scaffold created one. `useAgentChat` loads the stored history over HTTP and suspends while it does, hence the `Suspense`.
 
-`name: "default"` is the Durable Object instance key; pass a per-user value (user id, session id) to give each user their own history. Delete the local `app/api/chat/route.ts` the scaffold created, since the agent runs on the Worker instead.
+## What to know
 
-## Notes
-
-- **Type gap on `addToolOutput`**: `useAgentChat`'s return type omits `useChat`'s `addToolOutput` and replaces it with a slightly different shape. If TypeScript flags the `useAISDKRuntime(chat)` call, cast at the call site: `useAISDKRuntime(chat as Parameters<typeof useAISDKRuntime>[0])`.
-- **`setMessages` round-trips through the Durable Object**: `useAgentChat` broadcasts the new list over the WebSocket, so `onImport`/`onEdit`/`onReload` persist server-side automatically, at the cost of one extra WebSocket round-trip per mutation (eventual, not transactional, consistency).
-- **Authenticate before production**: `routeAgentRequest` accepts any client that knows the agent class and `name`; gate the fetch handler with a header/cookie check, forward the same credential from `useAgent`'s `headers`/`query` options, and tighten CORS to an explicit allowlist.
+- **`name` selects the conversation.** Each name is its own agent with its own history. Use a conversation id, and check on the server that the user may open it; anyone who can reach the route can otherwise read any conversation by its name.
+- **Authenticate in both hooks.** `onBeforeConnect` covers the WebSocket and `onBeforeRequest` the history request; `query` is sent with both. A browser cannot set headers on a WebSocket, so use a short-lived token in `query`, or a cookie when both sides share an origin.
+- **A list of conversations is yours to build.** `useChatRuntime` and its `cloud` option create their own `useChat` and do not fit here. Keep the ids in your database and change `chatId`, or run this hook inside `useRemoteThreadListRuntime`, see [remote-adapter](../../thread-list/references/remote-adapter.md).
+- **Instructions and tools registered in the page do not reach the agent.** Define both in `onChatMessage`.
+- **Edited turns stay in the agent's history.** `useAgentChat` sends every message change to the agent, which adds and updates messages but does not delete the ones an edit replaces. The model still sees them, and they return after a reload. To erase a conversation, call `chat.clearHistory()`.
+- `chat.isStreaming` is also true for replies the server started, for example after a scheduled task.
+- Both Cloudflare packages are before 1.0 and change between minor versions, so pin the versions you tested, and keep the two in step.

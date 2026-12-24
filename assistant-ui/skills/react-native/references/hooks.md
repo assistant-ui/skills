@@ -1,132 +1,88 @@
-# React Native hooks and scoped providers
+# Native hooks
 
-Import native state, runtime, tool, and provider APIs from `@assistant-ui/react-native`. The hooks read the nearest runtime and primitive scope, so place them below `AssistantRuntimeProvider` and the primitive that establishes the relevant message, part, attachment, suggestion, or thread-list-item context.
+State, actions, events and model context work exactly as in `@assistant-ui/react`; only the import path changes. This file covers which hooks exist on native and the patterns a native screen needs. For the state tree itself, see [state-hooks](../../runtime/references/state-hooks.md).
 
-## State and actions
+## State, actions, events
 
-`useAuiState` selects reactive state. Return a primitive or stable reference only. Returning an object or array literal subscribes a component to every update, and selecting the complete state throws.
+| Hook | Returns | Rule |
+| --- | --- | --- |
+| `useAuiState(selector)` | The selected value | Return a primitive or a stable reference. A selector that builds an object or array fails with "Maximum update depth exceeded". |
+| `useAui()` | The client | Use it in handlers. Takes no arguments. |
+| `useAuiEvent(name, callback)` | Nothing | Runs on the event without re-rendering. |
 
-```tsx
-import { useAui, useAuiState } from "@assistant-ui/react-native";
-import { Button } from "react-native";
+A header and a drawer that follow the runtime:
 
-function ComposerStatus() {
-  const text = useAuiState((s) => s.composer.text);
-  const isRunning = useAuiState((s) => s.thread.isRunning);
+```tsx title="components/chat-header.tsx"
+import { useAui, useAuiEvent, useAuiState } from "@assistant-ui/react-native";
+import { AccessibilityInfo, Pressable, Text, View } from "react-native";
+
+export function ChatHeader({ closeDrawer }: { closeDrawer: () => void }) {
   const aui = useAui();
+  const title = useAuiState((s) => s.threadListItem.title || "New chat");
+  const isRunning = useAuiState((s) => s.thread.isRunning);
+
+  useAuiEvent("threads.selectionChanged", closeDrawer);
+  useAuiEvent("thread.runEnd", () => {
+    AccessibilityInfo.announceForAccessibility("Response finished");
+  });
 
   return (
-    <Button
-      title={isRunning ? "Stop" : "Send " + text}
-      onPress={() => (isRunning ? aui.thread.cancelRun() : aui.composer.send())}
-    />
+    <View style={{ flexDirection: "row", justifyContent: "space-between" }}>
+      <Text numberOfLines={1}>{title}</Text>
+      <Pressable
+        accessibilityRole="button"
+        disabled={isRunning}
+        onPress={() => aui.threads.switchToNewThread()}
+      >
+        <Text>New</Text>
+      </Pressable>
+    </View>
   );
 }
 ```
 
-Use `useAui()` with no arguments for imperative methods. State accessors are properties: `aui.thread`, `aui.threads`, `aui.message`, `aui.composer`, `aui.part`, and `aui.threadListItem`. Methods stay calls, such as `aui.composer.setText(text)` and `aui.thread.composer().send()`.
+Common actions:
 
-`useAuiEvent` subscribes without triggering render. Prefer state selectors for ordinary UI updates; the supported selection event is `threads.selectionChanged`.
+| Goal | Call |
+| --- | --- |
+| Send a prompt without touching the draft | `aui.thread.append("Summarize this")` |
+| Fill or send the draft | `aui.composer.setText(text)`, `aui.composer.send()` |
+| Stop the run | `aui.thread.cancelRun()` |
+| Open a thread, for example from a push notification | `aui.threads.switchToThread(id)` |
+| Inside a message row | `aui.message.reload()`, `aui.composer.beginEdit()` |
 
-```tsx
-import { useAuiEvent } from "@assistant-ui/react-native";
-
-useAuiEvent("threads.selectionChanged", () => {
-  saveSelectedThread();
-});
-```
+A scope exists only under the component that provides it: `s.message` in a message row, `s.part` in a part, `s.threadListItem` in a list row (elsewhere it is the selected thread). Read a scope that may be missing through `s.optional`, for example `s.optional.message?.role`.
 
 ## Runtime hooks
 
-`useLocalRuntime` creates an `AssistantRuntime` from a `ChatModelAdapter`. Use it for a custom streaming protocol, local thread state, or native-only prototypes.
+| Hook | From | Use it when |
+| --- | --- | --- |
+| `useChatRuntime` | `@assistant-ui/ai-sdk` | The backend returns an AI SDK UI message stream |
+| `useLocalRuntime` | `@assistant-ui/react-native` | You write a `ChatModelAdapter` for another protocol |
+| `useExternalStoreRuntime` | `@assistant-ui/react-native` | Your own store owns the messages |
+| `useRemoteThreadListRuntime` | `@assistant-ui/react-native` | Threads are listed and stored by an adapter |
 
-```tsx
-import { useLocalRuntime } from "@assistant-ui/react-native";
+Create the runtime in one place, above the navigator. A runtime created inside a screen is destroyed with the screen, and its running response with it.
 
-const runtime = useLocalRuntime(chatModel, {
-  initialMessages: [],
-  adapters: {
-    history: historyAdapter,
-    attachments: attachmentAdapter,
-    feedback: feedbackAdapter,
-    suggestion: suggestionAdapter,
-  },
-});
-```
+`useAssistantTransportRuntime` is not exported on native.
 
-`useRemoteThreadListRuntime` layers a backend-owned thread list around a per-thread runtime hook. Give it a `runtimeHook`, a `RemoteThreadListAdapter`, and `allowNesting: true` only when nesting should deliberately become a no-op.
+## Model context
 
-```tsx
+`useAssistantInstructions(text)` and `useAssistantContext({ getContext })` add to the system prompt while the component is mounted:
+
+```tsx title="components/order-context.tsx"
 import {
-  useLocalRuntime,
-  useRemoteThreadListRuntime,
+  useAssistantContext,
+  useAssistantInstructions,
 } from "@assistant-ui/react-native";
 
-const runtime = useRemoteThreadListRuntime({
-  runtimeHook: () => useLocalRuntime(chatModel),
-  adapter: threadListAdapter,
-});
-```
-
-For the standard AI SDK v7 route, prefer `useChatRuntime` from `@assistant-ui/ai-sdk` with `AssistantChatTransport`; it is not a React Native package export. See the main skill for that boundary.
-
-## Model-context hooks
-
-Use `defineToolkit` for toolkit definitions and add `Metro` `withAui` before using a `"use generative"` module. Mount tools through a `config` on `AssistantRuntimeProvider`, or extend an existing scope with `AuiProvider`.
-
-```tsx
-import {
-  AuiConfig,
-  AuiProvider,
-  Tools,
-  useAui,
-} from "@assistant-ui/react-native";
-
-function ToolScope({ children }: { children: React.ReactNode }) {
-  const aui = useAui();
-  const config = AuiConfig({ tools: Tools({ toolkit }) });
-
-  return (
-    <AuiProvider extends={aui} config={config}>
-      {children}
-    </AuiProvider>
-  );
+export function OrderContext({ orderId }: { orderId: string }) {
+  useAssistantInstructions("Answer questions about the open order.");
+  useAssistantContext({ getContext: () => `Open order: ${orderId}` });
+  return null;
 }
 ```
 
-`useAssistantDataUI` registers a renderer for a named data part. `useAssistantInstructions` adds system instructions. `useInlineRender` preserves a renderer identity while values closed over by its parent change. `useAuiToolOverrides` supplies a runtime executor or disables a toolkit entry.
+Render it anywhere under the provider. Both arrive in the `system` field of the request, so they have no effect until the route passes `system` to the model as `instructions`. The chat route in the Expo scaffold reads only `messages` and `tools`; add `system` there.
 
-```tsx
-import {
-  useAssistantDataUI,
-  useAssistantInstructions,
-} from "@assistant-ui/react-native";
-import { Text } from "react-native";
-
-useAssistantInstructions("Answer concisely.");
-useAssistantDataUI({
-  name: "weather_card",
-  render: ({ data }) => <Text>{data.summary}</Text>,
-});
-```
-
-The legacy `makeAssistantTool`, `useAssistantTool`, `makeAssistantToolUI`, and `useAssistantToolUI` exports are deprecated. Use `defineToolkit` and `Tools({ toolkit })` for new work.
-
-## Scoped providers
-
-These providers establish the scopes that `useAuiState` and primitives read. Most application UIs receive the scope from the corresponding list or parts component automatically. Use a provider directly when rendering a single indexed resource or building an unusual layout.
-
-| Provider | Scope it establishes |
-|---|---|
-| `MessageByIndexProvider` | `s.message` |
-| `PartByIndexProvider` | `s.part` |
-| `TextMessagePartProvider` | text part state |
-| `MessageAttachmentByIndexProvider` | message attachment state |
-| `ComposerAttachmentByIndexProvider` | composer attachment state |
-| `SuggestionByIndexProvider` | suggestion state |
-| `ThreadListItemByIndexProvider` | `s.threadListItem` |
-| `ThreadListItemRuntimeProvider` | thread-list-item runtime |
-| `ChainOfThoughtByIndicesProvider` | chain of thought state |
-| `ChainOfThoughtPartByIndexProvider` | chain-of-thought part state |
-
-`RuntimeAdapterProvider` supplies runtime adapter overrides to descendants. Use `useRuntimeAdapters()` to read those adapter bindings rather than threading them through unrelated component props.
+Tools go through `Tools({ toolkit })` in the provider's `config`; see the main [SKILL](../SKILL.md#tools). `useAuiToolOverrides`, `Interactables` and `useAssistantDataUI` are exported on native too, and `render` functions return native components. `makeAssistantVisible`, the assistant frame hooks and the WebMCP provider are web only.

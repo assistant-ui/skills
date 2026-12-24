@@ -1,159 +1,309 @@
 # Assistant Transport
 
-"Assistant Transport" names two related things: a **wire encoding** (`AssistantTransportEncoder`/`AssistantTransportDecoder` in `assistant-stream`, an SSE-JSON alternative to Data Stream for the same `AssistantStreamChunk` values) and a **state-streaming runtime** (`useAssistantTransportRuntime` in `@assistant-ui/react`, layered on `ExternalStoreRuntime`, where the backend streams snapshots of its own agent state rather than message parts). The runtime commonly rides on the wire encoding, but you can use either independently: the encoder as a drop-in swap for `DataStreamEncoder`, or the runtime's `update-state` operations carried inside a Data Stream response instead.
+The server owns a JSON state, and the browser mirrors it. The browser posts commands, the server streams changes to the state, and a converter in the browser turns the state into messages.
 
-## Contents
+Contents: [Backend](#backend) | [Frontend](#frontend) | [Request body](#request-body) | [State operations](#state-operations) | [Frontend tools](#frontend-tools) | [Editing](#editing) | [Custom commands](#custom-commands) | [Reading the state](#reading-the-state) | [Threads and stored state](#threads-and-stored-state) | [Resume after a reload](#resume-after-a-reload) | [Errors and Stop](#errors-and-stop) | [What it does not do](#what-it-does-not-do)
 
-[Wire encoding](#wire-encoding) | [When to use the runtime](#when-to-use-the-runtime) | [Building a frontend](#building-a-frontend) | [Backend payload](#backend-payload) | [State converter](#state-converter) | [Editing and custom commands](#editing-and-custom-commands) | [Resuming from a sync server](#resuming-from-a-sync-server) | [Streaming state operations](#streaming-state-operations) | [Adapter support](#adapter-support)
+## Backend
 
-## Wire encoding
+The Python package records your changes to `controller.state` as operations, so Python is the shortest way to write this endpoint. `run_agent` is your own code.
 
-`AssistantTransportEncoder` serializes each `AssistantStreamChunk` as a JSON `data:` line and closes with `data: [DONE]`; `AssistantTransportDecoder` reverses it. Both carry `Content-Type: text/event-stream`. Build the stream the same way as Data Stream, just swap the encoder:
+```python title="main.py"
+from typing import Any, Literal
+from uuid import uuid4
 
-```ts
+from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel
+
+from assistant_stream import RunController, create_run
+from assistant_stream.serialization import AssistantTransportResponse
+
+from agent import run_agent
+
+app = FastAPI()
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["http://localhost:3000"],
+    allow_methods=["POST"],
+    allow_headers=["*"],
+)
+
+
+class AddMessage(BaseModel):
+    type: Literal["add-message"]
+    message: dict[str, Any]
+    parentId: str | None = None
+    sourceId: str | None = None
+
+
+class AddToolResult(BaseModel):
+    type: Literal["add-tool-result"]
+    toolCallId: str
+    toolName: str
+    result: Any
+    isError: bool = False
+
+
+class AssistantRequest(BaseModel):
+    commands: list[AddMessage | AddToolResult]
+    state: dict[str, Any] | None = None
+    system: str | None = None
+    tools: dict[str, Any] | None = None
+    threadId: str | None = None
+
+
+def apply_command(state: Any, command: AddMessage | AddToolResult) -> None:
+    if isinstance(command, AddMessage):
+        state["messages"].append(command.message)
+        return
+    for message in state["messages"]:
+        for part in message["parts"]:
+            if part.get("toolCallId") == command.toolCallId:
+                part["result"] = command.result
+                part["isError"] = command.isError
+
+
+@app.post("/assistant")
+async def assistant(request: AssistantRequest) -> AssistantTransportResponse:
+    async def run(controller: RunController) -> None:
+        if controller.state is None:
+            controller.state = {}
+        controller.state.setdefault("messages", [])
+        for command in request.commands:
+            apply_command(controller.state, command)
+
+        controller.state["messages"].append(
+            {
+                "id": f"msg_{uuid4().hex}",
+                "role": "assistant",
+                "parts": [{"type": "text", "text": ""}],
+            }
+        )
+        reply = controller.state["messages"][-1]["parts"][0]
+        async for delta in run_agent(request):
+            reply["text"] += delta
+
+    return AssistantTransportResponse(create_run(run, state=request.state))
+```
+
+- Apply all commands first, in order. One request can carry several.
+- Put the user message into the state in the first write, with the id it came with. The browser shows its own copy only until the first state change arrives.
+- `commands` must list every command type you use. FastAPI answers 422 to one it does not know.
+- `request.state` comes from the browser. Treat it as user input, or load the state yourself, see [Threads and stored state](#threads-and-stored-state).
+
+The same endpoint in TypeScript writes the operations by hand:
+
+```ts title="app/api/assistant/route.ts"
 import {
   AssistantStream,
   AssistantTransportEncoder,
-  createAssistantStreamController,
+  createAssistantStream,
+  type AssistantTransportStateOperation,
 } from "assistant-stream";
+import { applyCommands, runAgent } from "@/lib/agent";
 
 export async function POST(req: Request) {
-  const [stream, controller] = createAssistantStreamController();
+  const { state, commands } = await req.json();
+  const next = applyCommands(state, commands);
+  const index = String(next.messages.length);
 
-  controller.appendText("Hello ");
-  controller.appendText("world!");
-  controller.close();
+  const stream = createAssistantStream(async (controller) => {
+    const emit = (...operations: AssistantTransportStateOperation[]) =>
+      controller.enqueue({ type: "update-state", path: [], operations });
+
+    emit(
+      { type: "set", path: [], value: next },
+      {
+        type: "set",
+        path: ["messages", index],
+        value: {
+          id: crypto.randomUUID(),
+          role: "assistant",
+          parts: [{ type: "text", text: "" }],
+        },
+      },
+    );
+    for await (const delta of runAgent(next, req.signal)) {
+      emit({
+        type: "append-text",
+        path: ["messages", index, "parts", "0", "text"],
+        value: delta,
+      });
+    }
+  });
 
   return AssistantStream.toResponse(stream, new AssistantTransportEncoder());
 }
 ```
 
-```ts
-import { AssistantStream, AssistantTransportDecoder } from "assistant-stream";
+## Frontend
 
-const stream = AssistantStream.fromResponse(response, new AssistantTransportDecoder());
-for await (const chunk of stream) {
-  console.log(chunk);
-}
-```
-
-`AssistantTransportDecoder({ strict })` (default `strict: true`) throws if the body ends without `[DONE]`; pass `{ strict: false }` to warn and continue instead. Both classes accept every `AssistantStreamChunk` type from [SKILL.md](../SKILL.md), including `update-state`, which is how the runtime below rides on this same wire encoding.
-
-## When to use the runtime
-
-Pick `useAssistantTransportRuntime` over Data Stream when your backend does not have a streaming protocol yet and you want one, when your agent already carries rich internal state worth surfacing directly (an open-source LangGraph agent, a custom framework), or when you need bidirectional custom commands beyond a simple message turn. If you only need to stream message parts, Data Stream is simpler. React state access (`useAssistantTransportState`, the `Assistant.ExternalState` module augmentation) and the general `ExternalStoreRuntime` shape live in [runtime](../../runtime/SKILL.md); this file covers the wire-facing half: the request and response contract, and how the backend produces it.
-
-The frontend receives state snapshots and renders them; it never mutates state directly. User actions (sending a message, submitting a tool result) become **commands** queued on the client: while idle a new command sends immediately, otherwise it waits for the in-flight request to finish, then the queue drains.
-
-## Building a frontend
-
-```tsx
+```tsx title="app/runtime-provider.tsx"
 "use client";
 
+import type { ReactNode } from "react";
 import {
   AssistantRuntimeProvider,
-  AssistantTransportConnectionMetadata,
+  unstable_createMessageConverter as createMessageConverter,
   useAssistantTransportRuntime,
+  type AssistantTransportConnectionMetadata,
+  type ThreadMessageLike,
 } from "@assistant-ui/react";
 
-type State = { messages: Message[] };
+type AgentPart =
+  | { type: "text"; text: string }
+  | { type: "image"; image: string }
+  | {
+      type: "tool-call";
+      toolCallId: string;
+      toolName: string;
+      argsText: string;
+      result?: unknown;
+      isError?: boolean;
+    };
 
-const converter = (state: State, connectionMetadata: AssistantTransportConnectionMetadata) => {
-  const optimistic = connectionMetadata.pendingCommands
-    .filter((c) => c.type === "add-message")
-    .map((c) => c.message);
+type AgentMessage = {
+  id: string;
+  role: "user" | "assistant";
+  parts: AgentPart[];
+};
+
+export type AgentState = { messages: AgentMessage[] };
+
+const messageConverter = createMessageConverter(
+  (message: AgentMessage): ThreadMessageLike => ({
+    id: message.id,
+    role: message.role,
+    content: message.parts,
+  }),
+);
+
+const converter = (
+  state: AgentState,
+  { pendingCommands, isSending }: AssistantTransportConnectionMetadata,
+) => {
+  const pending = pendingCommands.flatMap((command): AgentMessage[] =>
+    command.type === "add-message" &&
+    command.message.role === "user" &&
+    command.message.id
+      ? [
+          {
+            id: command.message.id,
+            role: "user",
+            parts: [...command.message.parts],
+          },
+        ]
+      : [],
+  );
 
   return {
-    messages: [...state.messages, ...optimistic],
-    isRunning: connectionMetadata.isSending || false,
+    messages: messageConverter.toThreadMessages(
+      [...state.messages, ...pending],
+      isSending,
+    ),
+    isRunning: isSending,
   };
 };
 
-export function MyRuntimeProvider({ children }: { children: React.ReactNode }) {
-  const runtime = useAssistantTransportRuntime({
+export function RuntimeProvider({ children }: { children: ReactNode }) {
+  const runtime = useAssistantTransportRuntime<AgentState>({
+    api: "http://localhost:8000/assistant",
+    protocol: "assistant-transport",
     initialState: { messages: [] },
-    api: "http://localhost:8010/assistant",
     converter,
-    headers: async () => ({ Authorization: "Bearer token" }),
-    onError: (error, { updateState }) => {
-      updateState((s) => ({ ...s, lastError: error.message }));
-    },
-    onCancel: ({ updateState }) => {
-      updateState((s) => ({ ...s, status: "cancelled" }));
-    },
+    headers: {},
+    onError: (error) => console.error(error),
   });
 
-  return <AssistantRuntimeProvider runtime={runtime}>{children}</AssistantRuntimeProvider>;
+  return (
+    <AssistantRuntimeProvider runtime={runtime}>
+      {children}
+    </AssistantRuntimeProvider>
+  );
 }
 ```
 
-`useAssistantTransportRuntime` also accepts `resumeApi`, `resumeStateApi`, `protocol` (`"data-stream" | "assistant-transport"`), `body`, `prepareSendCommandsRequest`, `capabilities`, `adapters`, `onResponse`, and `onFinish`; the full option list is in the [transport API reference](https://www.assistant-ui.com/docs/api-reference/transport/assistant-transport). `onError` receives the commands that were in transit; `onCancel` receives in-transit and queued commands on a direct cancel, or only queued commands after an error (in-transit ones already reached `onError`). Both get an `updateState` callback for a client-only state patch, no request involved.
+- `protocol` must match the server. The default is `"data-stream"`, for a server that returns `DataStreamResponse`. It is not detected from the response.
+- `headers` is required, even when empty. It can be an async function, and so can `body`.
+- Define the converter outside the component. A new function on every render converts everything again.
+- `pendingCommands` holds what the server has not answered yet, sent or not. The command carries `parts`, not `content`, so convert it like any other message.
+- For LangChain messages, pass `convertLangChainMessages` from `@assistant-ui/react-langgraph` to `createMessageConverter`.
 
-## Backend payload
+The converter helper is an `unstable_` export, so its API can change in any release.
 
-Every POST carries:
+## Request body
 
-```ts
-{
-  state: T,                                     // the state the frontend last saw
-  commands: AssistantTransportCommand[],
-  system?: string,
-  tools?: Record<string, ToolJSONSchema>,
-  threadId: string | null,                      // null for a new thread
-  parentId?: string | null,                      // set when editing or branching
-  callSettings?: { maxTokens, temperature, topP, presencePenalty, frequencyPenalty, seed },
-  config?: { apiKey, baseUrl, modelName },
-}
+| Field | Content |
+| --- | --- |
+| `commands` | Every command since the last request, oldest first. |
+| `state` | The whole state as the browser has it. |
+| `system`, `tools` | Instructions, and tool schemas keyed by name. |
+| `threadId` | Id from the thread list. |
+| `parentId` | Present when the request appends or edits a message. |
+| `callSettings`, `config` | Model settings that the app registered. Read them here. The same fields are also copied to the top level. |
+
+Two commands are built in:
+
+| Command | Fields |
+| --- | --- |
+| `add-message` | `message: { role, id, parts }`, `parentId`, `sourceId`. Parts are `text` or `image`. |
+| `add-tool-result` | `toolCallId`, `toolName`, `result`, `isError`, `artifact?`, `modelContent?` |
+
+One request runs at a time. Commands sent meanwhile wait and go out together when it ends. `prepareSendCommandsRequest` receives the assembled body and returns the one to send, for example without `state`.
+
+## State operations
+
+There are two, and both address the state by a path of strings:
+
+| Operation | Effect |
+| --- | --- |
+| `{ "type": "set", "path": [...], "value": ... }` | Writes a value and creates missing objects on the way. An array index equal to the length appends. A larger one is an error. |
+| `{ "type": "append-text", "path": [...], "value": "..." }` | Extends the string at the path. It must already be a string. |
+
+Nothing deletes. To remove a key or shorten a list, `set` the parent. An empty path replaces the whole state.
+
+Real output of `AssistantTransportEncoder`:
+
+```text
+data: {"type":"update-state","path":[],"operations":[{"type":"set","path":["messages","0"],"value":{"id":"m1","role":"assistant","parts":[{"type":"text","text":"Hel"}]}}]}
+
+data: {"type":"update-state","path":[],"operations":[{"type":"append-text","path":["messages","0","parts","0","text"],"value":"lo"}]}
+
+data: [DONE]
+
 ```
 
-Read `callSettings` and `config` from these nested objects; a previous wire shape also spread them at the top level (`body.modelName`, and so on), and both are still sent for compatibility, but the top-level fields are deprecated.
+The body is server-sent events with JSON chunks and a final `[DONE]`, which the decoder requires. `DataStreamEncoder` carries the same operations as `aui-state:[...]` lines. The runtime reads only the state from the stream. Text parts that you append to the controller are not shown, so write everything visible into the state.
 
-`AssistantTransportCommand` always includes the built-ins `add-message` and `add-tool-result`; declare more by augmenting `Assistant.Commands` (see [Editing and custom commands](#editing-and-custom-commands)).
+## Frontend tools
 
-## State converter
+Register tools with `AuiConfig({ tools: Tools({ toolkit }) })` on the provider, as with every runtime. When the converted messages contain a tool call whose `argsText` is complete JSON and that has no result, the runtime runs `execute` and posts an `add-tool-result` command. Write the result into the state and continue the agent, as `apply_command` above does.
 
-The converter is the only place agent state becomes assistant-ui messages:
+A tool that asks the user works the same way through `addResult`. The runtime has no approval callback, so `respondToApproval` throws. For an approval, use a human tool or a custom command.
 
-```ts
-(
-  state: T,
-  connectionMetadata: {
-    pendingCommands: AssistantTransportCommand[];
-    isSending: boolean;
-    toolStatuses: Record<string, ToolExecutionStatus>;
-  },
-) => {
-  messages: ThreadMessage[];
-  isRunning: boolean;
-  state?: ReadonlyJSONValue;
-}
+## Editing
+
+Set `capabilities: { edit: true }`. An edit arrives as an `add-message` whose `sourceId` names the replaced message and whose `parentId` names the message before it. Cut the list after the parent, then append:
+
+```python
+def add_message(state, command):
+    messages = list(state["messages"])
+    if command.parentId is None:
+        state["messages"] = []
+    else:
+        for index, message in enumerate(messages):
+            if message["id"] == command.parentId:
+                state["messages"] = messages[: index + 1]
+                break
+    state["messages"].append(command.message)
 ```
 
-For an agent that already exposes a message list in a foreign shape, `unstable_createMessageConverter` builds the `ThreadMessage` mapping (and its inverse, `toOriginalMessage`/`toOriginalMessages`, for reading custom fields back out in a component):
+This version also handles a normal new message, whose parent is the last one. The copy with `list()` is needed, because `controller.state` does not support slices.
 
-```ts
-import { unstable_createMessageConverter as createMessageConverter } from "@assistant-ui/react";
+## Custom commands
 
-type YourMessage = { id: string; role: "user" | "assistant"; content: string };
-
-const messageConverter = createMessageConverter((message: YourMessage) => ({
-  role: message.role,
-  content: [{ type: "text", text: message.content }],
-}));
-
-const converter = (state: YourAgentState) => ({
-  messages: messageConverter.toThreadMessages(state.messages),
-  isRunning: false,
-});
-```
-
-`@assistant-ui/react-langgraph` ships `convertLangChainMessages` as a ready-made converter function for LangChain-shaped messages.
-
-## Editing and custom commands
-
-Editing is off by default; turn it on with `capabilities: { edit: true }`. An `add-message` command carrying `parentId` (insert after) and `sourceId` (the message being replaced, `null` for a genuinely new message) then reaches the backend, which truncates messages after `parentId`, appends the new message, and streams the updated state back.
-
-Declare a custom command by augmenting `Assistant.Commands`, then dispatch it with `useAssistantTransportSendCommand`:
+Declare the command, send it, and add a model for it to the server's `commands` union.
 
 ```ts title="assistant.config.ts"
 import "@assistant-ui/react";
@@ -161,81 +311,143 @@ import "@assistant-ui/react";
 declare module "@assistant-ui/react" {
   namespace Assistant {
     interface Commands {
-      myCustomCommand: { type: "my-custom-command"; data: string };
+      setTopic: { type: "set-topic"; topic: string };
+    }
+    interface ExternalState {
+      agent: { messages: { id: string }[]; topic?: string };
     }
   }
 }
 ```
 
-```ts
+```tsx title="components/topic-button.tsx"
+"use client";
+
 import { useAssistantTransportSendCommand } from "@assistant-ui/react";
 
-function MyButton() {
+export function TopicButton({ topic }: { topic: string }) {
   const sendCommand = useAssistantTransportSendCommand();
   return (
-    <button onClick={() => sendCommand({ type: "my-custom-command", data: "hello" })}>
-      Send
+    <button
+      type="button"
+      onClick={() => sendCommand({ type: "set-topic", topic })}
+    >
+      {topic}
     </button>
   );
 }
 ```
 
-Custom commands follow the same lifecycle as the built-ins and show up in `connectionMetadata.pendingCommands` for optimistic rendering, and in `onError`/`onCancel` alongside `add-message` and `add-tool-result`.
+A custom command starts a request like a message does. If it only changes state, return without calling the model.
 
-## Resuming from a sync server
+## Reading the state
 
-Resuming an active run after a reload requires a sync server (an enterprise feature) that retains in-flight state. Set `resumeApi` to reconnect to the stream; the runtime calls `aui.thread.resumeRun({ parentId })` when you detect an active run on mount. Setting `resumeStateApi` additionally hydrates the resumed run's starting state: the runtime posts `{ threadId }`, expects back `{ runId, state }`, and includes `runId` in the resume request (dropping any `state` supplied through `body` or `prepareSendCommandsRequest`, and taking precedence over both). A missing active run returns `204 No Content` and the resume is skipped without error; a failing `resumeStateApi` preflight fails the resume closed, so only point it at a server that actually implements the initial-state route.
+`useAssistantTransportState(selector)` returns a part of the agent state in any component below the provider. It throws `The current thread is not backed by the useAssistantTransportRuntime runtime.` until the thread has mounted, which includes the first render and server rendering. Outside of a message, render the component only after loading:
 
-This is unrelated to `assistant-stream/resumable` (see [resumable.md](./resumable.md)), which resumes the byte stream of a single in-flight response rather than an agent's run state.
+```tsx title="components/topic.tsx"
+"use client";
 
-## Streaming state operations
+import { useAssistantTransportState, useAuiState } from "@assistant-ui/react";
 
-The state-streaming side of the protocol is two operations, diffed against the previous state at an arbitrary JSON path:
+function TopicLabel() {
+  const topic = useAssistantTransportState((state) => state.topic);
+  return <p>{topic ?? "No topic"}</p>;
+}
 
-```json
-{ "type": "set", "path": ["status"], "value": "completed" }
-{ "type": "append-text", "path": ["message"], "value": " World" }
+export function Topic() {
+  const isLoading = useAuiState((s) => s.thread.isLoading);
+  return isLoading ? null : <TopicLabel />;
+}
 ```
 
-On the wire these arrive as an `AssistantStreamChunk` with `type: "update-state"` and an `operations` array of exactly this shape (`AssistantTransportStateOperation`, exported from `assistant-stream`). A TypeScript backend emits one directly:
+## Threads and stored state
 
-```ts
-controller.enqueue({
-  type: "update-state",
-  path: [],
-  operations: [{ type: "set", path: ["status"], value: "running" }],
-});
+Without more setup, threads live in memory and `threadId` is a local id that changes on every reload. Pass `cloud` to back the thread list with Assistant Cloud, and `threadId` is stable. On Next.js, setting `NEXT_PUBLIC_ASSISTANT_BASE_URL` turns that on even without the option.
+
+Neither restores the agent state: a reopened thread starts from `initialState`. Store the state on the server by `threadId`, and load it when the thread opens. The browser sends that id, so the state route, the run route and the resume route must each check that the thread belongs to the signed-in user, and answer 404 otherwise.
+
+```tsx title="components/load-thread-state.tsx"
+"use client";
+
+import { useEffect } from "react";
+import { useAui, useAuiState } from "@assistant-ui/react";
+
+export function LoadThreadState() {
+  const aui = useAui();
+  const isLoading = useAuiState((s) => s.thread.isLoading);
+  const threadId = useAuiState((s) => s.threadListItem.remoteId);
+
+  useEffect(() => {
+    if (isLoading || !threadId) return;
+    const controller = new AbortController();
+    void (async () => {
+      const response = await fetch(`/api/threads/${threadId}/state`, {
+        signal: controller.signal,
+      });
+      if (!response.ok) return;
+      const state = await response.json();
+      const thread = aui.thread.getState();
+      if (thread.messages.length > 0 || thread.isRunning) return;
+      aui.thread.importExternalState(state);
+    })().catch(() => {});
+    return () => controller.abort();
+  }, [aui, isLoading, threadId]);
+
+  return null;
+}
 ```
 
-The documented reference backend is the Python `assistant-stream` package ([PyPI](https://pypi.org/project/assistant-stream/)), which diffs an entire `RunController.state` object for you and emits `set`/`append-text` automatically wherever you mutate it:
+The check before `importExternalState` matters: a new thread gets its `remoteId` during its first run, and a late load would overwrite that run. Once the server holds the state, drop `state` from the request with `prepareSendCommandsRequest`, and begin each run by setting the whole stored state.
 
-```python
-from assistant_stream import RunController, create_run
-from assistant_stream.serialization import DataStreamResponse
+## Resume after a reload
 
-@app.post("/assistant")
-async def chat_endpoint(request: ChatRequest):
-    async def run_callback(controller: RunController):
-        if controller.state is None:
-            controller.state = {"messages": []}
-        for command in request.commands:
-            if command.type == "add-message":
-                controller.state["messages"].append(command.message)
-        async for message in your_agent.stream():
-            controller.state["messages"].append(message)
+Set `resumeApi` and call `aui.thread.resumeRun({ parentId })` when your server says that a run is active. The runtime posts an empty `commands` list there and applies the stream it gets back.
 
-    stream = create_run(run_callback, state=request.state)
-    return DataStreamResponse(stream)
+The replayed operations must apply to a known state. The simplest way is to start every run with a `set` of the whole state, as the TypeScript route above does and `controller.state = state` does in Python. The replay then works from any starting point, and the endpoint can serve the stored bytes of a [resumable stream](./resumable.md). [python](./python.md#resumable-streams) has the matching server.
+
+```tsx title="components/resume-active-run.tsx"
+"use client";
+
+import { useEffect, useRef } from "react";
+import { useAui, useAuiState } from "@assistant-ui/react";
+
+// The server that also serves `api` and `resumeApi`.
+const API_URL = process.env.NEXT_PUBLIC_AGENT_URL ?? "";
+
+export function ResumeActiveRun({ sessionId }: { sessionId: string }) {
+  const aui = useAui();
+  const isLoading = useAuiState((s) => s.thread.isLoading);
+  const started = useRef(false);
+
+  useEffect(() => {
+    if (isLoading || started.current) return;
+    started.current = true;
+    void fetch(`${API_URL}/api/runs/${sessionId}`).then((response) => {
+      if (!response.ok) return;
+      const parentId = aui.thread.getState().messages.at(-1)?.id ?? null;
+      aui.thread.resumeRun({ parentId });
+    });
+  }, [aui, isLoading, sessionId]);
+
+  return null;
+}
 ```
 
-A `messages` key on `controller.state` is understood natively and streams as ordinary message parts; any other key streams as generic `set`/`append-text` operations. `create_run` exposes `controller.is_cancelled` and `controller.cancelled_event` for cooperative shutdown (about a 50ms window before forced cancellation) when the response stream closes early; put cleanup in a `finally` block. A LangGraph-specific helper, `assistant_stream.modules.langgraph.append_langgraph_event`, adapts `graph.astream(..., stream_mode=["messages", "updates"])` output onto `controller.state` directly.
+- A resume does not create a thread, so `threadId` is missing when the thread was never initialized. Send your own session id in `body` if you do not use a persistent thread list.
+- A 404 from `resumeApi` counts as a failed request and calls `onError`, so ask first.
+- If the server cannot start from a full state, `resumeStateApi` is a second endpoint. It receives `{ threadId }` and returns `{ runId, state }`, the state the run started from, or 204 when no run is active. The resume request then carries that `runId` and no `state`.
 
-## Adapter support
+## Errors and Stop
 
-| Adapter | Supported via |
-| --- | --- |
-| Attachments | `adapters.attachments` |
-| History | `adapters.history` |
-| Thread list | the outer thread list runtime (see [runtime](../../runtime/SKILL.md)) |
+- `onError(error, { commands, updateState })` receives the commands the server had not confirmed yet. The first state change confirms them, so the list is empty when a run fails later. They are not sent again, so put the text back into the composer if you want a retry. An `error` chunk in the stream arrives here too, after the stream has ended.
+- `onCancel({ commands, updateState, error? })` receives everything that was pending. After an error it is called with the commands that were still waiting.
+- `updateState` changes the browser's copy only.
+- Stop aborts the request. In Python, `controller.is_cancelled` becomes true and the task is cancelled shortly after. In TypeScript, listen to `req.signal`.
 
-Speech, dictation, feedback, and suggestions are not exposed by `AssistantTransport`; drop to `ExternalStoreRuntime` directly if you need them.
+## What it does not do
+
+- No regenerate button: the runtime reports no reload capability. Offer it as a custom command.
+- Only text and image parts of a user message are sent. A `file` part, such as a PDF, is dropped without an error. Upload such files yourself and send a link in the text or in a custom command.
+- No speech, dictation or suggestion adapters. `adapters` takes `attachments` only.
+- `runConfig` is ignored.
+- Only `@assistant-ui/react` exports these hooks. In React Native and Ink, prefer the [data stream](./data-stream.md).

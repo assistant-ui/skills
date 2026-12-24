@@ -1,77 +1,44 @@
-# Generative UI Tokens and Styling
+# Tokens and styling
 
-The default vocabulary renders semantic HTML tagged with `data-aui` and `data-aui-<prop>` attributes and ships no styles of its own, so it inherits nothing and collides with nothing. `npx assistant-ui@latest add generative-ui` installs a stylesheet written entirely against your existing shadcn theme variables (`--radius`, `--primary`, and the rest), so changing those in your own CSS carries through to the rendered widgets, plus `components/assistant-ui/elements/generative-ui.tsx`, which exports `styledGenerativeUILibrary`.
+The vocabulary renders plain HTML with `data-aui` attributes and no styles. The `generative-ui` element adds a stylesheet written against your shadcn theme variables, plus a library with a few better renderers.
 
 ## Contents
 
-- [Token arrays](#token-arrays)
-- [Restyling one component](#restyling-one-component)
-- [Swapping in the styled library](#swapping-in-the-styled-library)
-- [Overriding a single entry](#overriding-a-single-entry)
+- [Install the styles](#install-the-styles)
+- [Use the styled library](#use-the-styled-library)
+- [Theme variables](#theme-variables)
+- [Restyle one component](#restyle-one-component)
+- [Token values](#token-values)
 
-## Token arrays
+## Install the styles
 
-`@assistant-ui/generative-ui` exports these as `readonly` arrays, each paired with a type alias of its union (`TextSize`, `Color`, and so on), so a component's zod schema can validate against the same enum the model sees in its tool description.
-
-| Export | Values | Used by |
-|---|---|---|
-| `TEXT_SIZES` | `sm`, `md`, `lg`, `xl`, `2xl`, `3xl` | `Text.size` (default `md`), `Header.size` (default `lg`) |
-| `WEIGHTS` | `normal`, `medium`, `semibold`, `bold` | `Text.weight` |
-| `COLORS` | `emphasis`, `secondary`, `alpha-70`, `white`, `white-70`, `white-50` | `Text.color`; `Chart.color` reuses the same token names |
-| `IMAGE_SIZE_TOKENS` | `sm`, `md`, `lg` | `Image.size` (also accepts a raw pixel number) |
-| `ALIGNS` | `start`, `center`, `end` | `Col.align`, `Row.align` |
-| `JUSTIFIES` | `start`, `center`, `end`, `between` | `Row.justify` |
-| `BUTTON_STYLES` | `primary`, `secondary`, `outline`, `ghost`, `danger` | `Button.buttonStyle` |
-| `ALERT_TONES` | `info`, `success`, `warning`, `danger` | `Alert.tone` (default `info`) |
-| `ICON_NAMES` | 24 names: `sun`, `moon`, `cloud`, `rain`, `snow`, `wind`, `play`, `pause`, `check`, `x`, `star`, `heart`, `arrow-right`, `arrow-up-right`, `chevron-right`, `calendar`, `clock`, `map-pin`, `plane`, `truck`, `credit-card`, `user`, `search`, `bell` | `Icon.name` |
-
-`ICON_NAMES` is a real, stable export of the package (confirmed against the built type declarations) even though the published API reference's token page does not list it alongside the other eight arrays; treat the export list as authoritative over that page.
-
-```ts
-import {
-  TEXT_SIZES,
-  IMAGE_SIZE_TOKENS,
-  WEIGHTS,
-  COLORS,
-  ALIGNS,
-  JUSTIFIES,
-  BUTTON_STYLES,
-  ALERT_TONES,
-  ICON_NAMES,
-} from "@assistant-ui/generative-ui";
+```bash
+npx shadcn@latest add @assistant-ui/generative-ui
 ```
 
-## Restyling one component
+This merges the vocabulary CSS and its theme variables into your global stylesheet and writes `components/assistant-ui/elements/generative-ui.tsx`. That file exports `styledGenerativeUILibrary`, which equals `defaultGenerativeUILibrary` except for three entries: `Markdown` renders GitHub-flavored Markdown, `Diagram` draws its Mermaid source, and `Map` draws an OpenStreetMap map. The last two bring `beautiful-mermaid` and `leaflet` into the app.
 
-Target the `data-aui` attribute the component renders, for example the value half of a `Fact`:
+React Native ships its own look and ignores this stylesheet. It follows the device's light or dark mode.
 
-```css
-[data-aui="fact-value"] {
-  font-variant-numeric: tabular-nums;
-  font-size: 1.125rem;
-}
-```
+## Use the styled library
 
-A component's variant and size props surface as `data-aui-<prop>` attributes on the same element (`data-aui-size`, `data-aui-tone`, `data-aui-variant`), so a selector like `[data-aui="alert"][data-aui-tone="danger"]` reaches one variant without touching the rest. `Card` in particular renders as a plain section by default, so several in a row read as one answer rather than a stack of boxes; it takes on a framed surface only when the model sets `background`, when `confirm`/`cancel` add a footer, or when it is a `Carousel` slot, each of which sets its own `data-aui-*` hook to target.
+In a client module, use it as the library:
 
-## Swapping in the styled library
+```tsx title="app/catalog.tsx"
+"use client";
 
-`styledGenerativeUILibrary` differs from `defaultGenerativeUILibrary` in exactly one entry: its `Markdown` renders through `react-markdown` with GitHub-flavored markdown instead of dumping `value` as plain text. Both wrap the result in the same `<div data-aui="markdown">`, so styling already targeting that attribute keeps applying.
-
-Outside a `"use generative"` file, pass it directly:
-
-```tsx
-import { JSONGenerativeUI } from "@assistant-ui/generative-ui/react";
+import { toSpecCatalog } from "@assistant-ui/generative-ui/spec";
 import { styledGenerativeUILibrary } from "@/components/assistant-ui/elements/generative-ui";
 
-const generative = new JSONGenerativeUI({ library: styledGenerativeUILibrary });
+export const { catalog, components } = toSpecCatalog(styledGenerativeUILibrary);
 ```
 
-`styledGenerativeUILibrary` is itself a `"use client"` module. Inside a `"use generative"` toolkit file, that means it can be named **only** as the inline `render` value of a `defineGenerativeComponents` call, never passed directly as `library`, spread, or assigned to a top-level constant, or the compiler cannot split the client half from the server half. Override just the one entry that needs it:
+`styledGenerativeUILibrary` is itself a `"use client"` module, so a `"use generative"` file may name it only inside an inline `render`. Override the three entries there and keep the rest of each default:
 
 ```tsx title="app/toolkit.tsx"
 "use generative";
 
+import { defineToolkit } from "@assistant-ui/react";
 import {
   JSONGenerativeUI,
   defaultGenerativeUILibrary,
@@ -79,7 +46,9 @@ import {
 } from "@assistant-ui/generative-ui/react";
 import { styledGenerativeUILibrary } from "@/components/assistant-ui/elements/generative-ui";
 
-const markdown = defaultGenerativeUILibrary.Markdown!;
+const markdown = defaultGenerativeUILibrary["Markdown"]!;
+const diagram = defaultGenerativeUILibrary["Diagram"]!;
+const map = defaultGenerativeUILibrary["Map"]!;
 
 const generative = new JSONGenerativeUI({
   library: {
@@ -88,14 +57,78 @@ const generative = new JSONGenerativeUI({
       Markdown: {
         properties: markdown.properties,
         streamProperties: markdown.streamProperties,
-        description: "A markdown string, rendered with GitHub-flavored markdown.",
-        render: styledGenerativeUILibrary.Markdown!.render,
+        description: "A Markdown string, rendered as GitHub-flavored Markdown.",
+        render: styledGenerativeUILibrary["Markdown"]!.render,
+      },
+      Diagram: {
+        properties: diagram.properties,
+        description: diagram.description,
+        render: styledGenerativeUILibrary["Diagram"]!.render,
+      },
+      Map: {
+        properties: map.properties,
+        description: map.description,
+        render: styledGenerativeUILibrary["Map"]!.render,
       },
     }),
   },
 });
+
+export default defineToolkit({
+  present: generative.present({ display: "standalone" }),
+});
 ```
 
-## Overriding a single entry
+## Theme variables
 
-Overriding a component's markup, rather than only its CSS, is a library-level change: spread `defaultGenerativeUILibrary` (or `styledGenerativeUILibrary`) and replace one entry through `defineGenerativeComponents`, keeping its `properties` and `streamProperties` intact unless the new `render` needs different props. This is the same pattern [vocabulary.md](./vocabulary.md) uses to add a brand-new component; overriding an existing one just reuses its key.
+The stylesheet reads your shadcn variables (`--primary`, `--border`, `--radius`, `--chart-1` to `--chart-5`, and so on), so changing the theme changes the widgets. It adds three color variables with light and dark values, and a few optional sizes:
+
+| Variable | Controls | Default |
+| --- | --- | --- |
+| `--aui-panel` | Card fill | A faint tint of the text color |
+| `--aui-success`, `--aui-warning` | Alerts, deltas, and success states | Green and amber |
+| `--aui-control-height` | Height of buttons and inputs | `2.5rem` |
+| `--aui-control-font-size` | Text in buttons and inputs | `0.875rem` |
+| `--aui-button-padding-x`, `--aui-field-padding-x` | Horizontal padding | `1.25rem`, `0.875rem` |
+| `--aui-card-padding` | Padding inside a card | `1rem 1.125rem` |
+
+## Restyle one component
+
+Select on the attribute. Parts are named after the component, and most props appear as `data-aui-<prop>`:
+
+```css
+[data-aui="fact-value"] {
+  font-variant-numeric: tabular-nums;
+}
+
+[data-aui="alert"][data-aui-tone="danger"] {
+  border-width: 2px;
+}
+
+[data-aui="button"][data-aui-style="primary"] {
+  border-radius: 9999px;
+}
+```
+
+- `Button` exposes `buttonStyle` as `data-aui-style`.
+- A `Card` gets `data-aui-surface` when it has a `background` or a footer.
+- `Box` sizes and any `background` are inline styles, so attributes do not cover them.
+- `[data-aui="root"]` wraps each `present` call. A `render_spec` call is wrapped in `[data-gf-spec]`, which also carries `data-gf-streaming` while the spec arrives.
+
+To change markup rather than looks, replace the library entry: [vocabulary.md](./vocabulary.md#add-or-replace-a-component).
+
+## Token values
+
+`@assistant-ui/generative-ui` exports each list as a readonly array with a matching union type, so a custom component can accept the same values.
+
+| Export | Values | Used by |
+| --- | --- | --- |
+| `TEXT_SIZES` | `sm`, `md`, `lg`, `xl`, `2xl`, `3xl` | `Text`, `Header` |
+| `WEIGHTS` | `normal`, `medium`, `semibold`, `bold` | `Text` |
+| `COLORS` | `emphasis`, `secondary`, `alpha-70`, `white`, `white-70`, `white-50` | `Text`, `Chart` |
+| `IMAGE_SIZE_TOKENS` | `sm`, `md`, `lg` | `Image` |
+| `ALIGNS` | `start`, `center`, `end` | `Row`, `Col` |
+| `JUSTIFIES` | `start`, `center`, `end`, `between` | `Row` |
+| `BUTTON_STYLES` | `primary`, `secondary`, `outline`, `ghost`, `danger` | `Button` |
+| `ALERT_TONES` | `info`, `success`, `warning`, `danger` | `Alert` |
+| `ICON_NAMES` | `sun`, `moon`, `cloud`, `rain`, `snow`, `wind`, `play`, `pause`, `check`, `x`, `star`, `heart`, `arrow-right`, `arrow-up-right`, `chevron-right`, `calendar`, `clock`, `map-pin`, `plane`, `truck`, `credit-card`, `user`, `search`, `bell` | `Icon` |
