@@ -14,7 +14,7 @@ Two paths exist for auth. With AssistantCloud, the cloud handles the JWT exchang
 
 [Auth.js](https://authjs.dev/) (formerly NextAuth) is the dominant OSS auth library in the Next.js ecosystem. This section is the non-cloud path: session-cookie auth, a server-side `auth()` check on the API route, and per-user scoping on a custom thread list.
 
-Auth.js v5 does not put a stable `id` on `session.user` by default; only `email`, `name`, and `image` are exposed. Add `jwt`/`session` callbacks so the scoping queries below don't all run with `userId: undefined`:
+Auth.js v5 does not put a stable `id` on `session.user` by default; only `email`, `name`, and `image` are exposed. Add `jwt`/`session` callbacks so the scoping queries below don't all run with `userId: undefined`. For the JWT session strategy without a database adapter:
 
 ```ts title="auth.ts"
 import NextAuth from "next-auth";
@@ -22,8 +22,8 @@ import NextAuth from "next-auth";
 export const { handlers, signIn, signOut, auth } = NextAuth({
   providers: [/* your providers */],
   callbacks: {
-    async jwt({ token, user }) {
-      if (user) token.id = user.id;
+    async jwt({ token, account }) {
+      if (account) token.id = `${account.provider}:${account.providerAccountId}`;
       return token;
     },
     async session({ session, token }) {
@@ -33,6 +33,10 @@ export const { handlers, signIn, signOut, auth } = NextAuth({
   },
 });
 ```
+
+Use the provider's account id here, not `user.id`: without a database adapter, Auth.js generates a new random `user.id` at every OAuth sign-in, so threads saved under it are gone from the list the next time the user signs in.
+
+With a database adapter, `user.id` stays the same. To keep JWT sessions, set `session: { strategy: "jwt" }` and `if (user) token.id = user.id` in the `jwt` callback.
 
 With the database session strategy, use a single `session` callback that copies from the `user` argument (`session.user.id = user.id`) instead of the `jwt`/`session` pair above.
 
