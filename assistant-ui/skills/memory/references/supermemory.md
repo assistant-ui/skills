@@ -63,7 +63,7 @@ export async function POST(req: Request) {
 }
 ```
 
-`auth()` here is Auth.js's session lookup, which has `id` only after its session callback. With Clerk, use `const { userId } = await auth()` from `@clerk/nextjs/server`; with better-auth, read `session.user.id` from `auth.api.getSession({ headers: await headers() })`. Options:
+`auth()` here is Auth.js's session lookup, which has `id` only after its session callback; without a database adapter that id changes at every OAuth sign-in, so build it from `account.provider` and `account.providerAccountId`. With Clerk, use `const { userId } = await auth()` from `@clerk/nextjs/server`; with better-auth, read `session.user.id` from `auth.api.getSession({ headers: await headers() })`. Options:
 
 - `mode`: `"profile"` adds the user's profile, `"query"` adds memories relevant to the newest user message, and `"full"` adds both. The example sets it explicitly.
 - `addMemory`: `"always"` (default) saves the conversation; `"never"` only reads, for temporary or incognito threads.

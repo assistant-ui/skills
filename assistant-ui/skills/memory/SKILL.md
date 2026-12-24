@@ -45,7 +45,7 @@ Derive the namespace from your auth session, never from the request body. A name
 - One per user and assistant, `user_${userId}:support`, when assistants in one app must not share what they learn.
 - One per organization member, `org_${orgId}:user_${userId}`, for multi-tenant apps.
 
-Namespaces allow letters, digits, `_`, `:` and `-`, up to 100 characters. Build them from stable ids, not emails.
+Namespaces allow letters, digits, `_`, `:` and `-`, up to 100 characters. Build them from stable ids, not emails, and encode ids that contain anything else, such as Auth0's `auth0|123`.
 
 ## Common Gotchas
 
@@ -58,11 +58,15 @@ Namespaces allow letters, digits, `_`, `:` and `-`, up to 100 characters. Build 
 **Memories leak between users**
 
 - The namespace comes from the request body or a module-level constant. Resolve it from the session inside the handler.
-- The memory panel keeps the previous user's chips after an account switch. Render it with `key={userId}` so it remounts.
+- The memory panel keeps the previous user's chips after an account switch. Render it with `key={userId}` so it remounts, and add the organization id if the namespace has one.
 
 **Every request returns 401 with Auth.js**
 
 - Auth.js v5 leaves `id` off `session.user` by default. Add the session callback from the Auth.js integration page so the namespace has a stable user id.
+
+**Memory is empty after signing in again with Auth.js**
+
+- Without a database adapter, Auth.js makes a new `user.id` at every OAuth sign-in. In the `jwt` callback, set `token.id` to `${account.provider}:${account.providerAccountId}` when `account` is present.
 
 **`withSupermemory` throws that `id` is required**
 
