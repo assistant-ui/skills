@@ -1,112 +1,118 @@
-# AI SDK migration
+# Move to AI SDK 7
 
-Use this reference before an assistant-ui upgrade when the application uses AI SDK v4, v5, or v6. The target integration is @assistant-ui/ai-sdk with ai@^7 and @ai-sdk/react@^4.
+`@assistant-ui/ai-sdk` supports one AI SDK major at a time, currently 7 (`ai@^7.0.101`, `@ai-sdk/react@^4`). Migrate the AI SDK before you update the web package.
 
 ## Contents
 
-- [Compatibility and pins](#compatibility-and-pins)
-- [v4 and v5 to v6](#v4-and-v5-to-v6)
-- [v6 to v7](#v6-to-v7)
-- [Current v7 route](#current-v7-route)
-- [Approval gates](#approval-gates)
+- [Which adapter fits which major](#which-adapter-fits-which-major)
+- [Stay on an older major](#stay-on-an-older-major)
+- [Migrate to 7](#migrate-to-7)
+- [What changes in an assistant-ui route](#what-changes-in-an-assistant-ui-route)
+- [What changes on the client](#what-changes-on-the-client)
+- [Stored messages](#stored-messages)
 
-## Compatibility and pins
+## Which adapter fits which major
 
-| AI SDK | assistant-ui integration | Required packages |
-| --- | --- | --- |
-| v4 | @assistant-ui/react-data-stream | ai@^4 |
-| v4, obsolete alternative | @assistant-ui/react-ai-sdk@0.10.16 | AI SDK v4 support ended on that line |
-| v5 | @assistant-ui/react-ai-sdk@1.1.21 | ai@^5, @ai-sdk/react@^2, @ai-sdk/openai@^1 |
-| v6 | @assistant-ui/react-ai-sdk@1.3.40 | ai@^6, @ai-sdk/react@^3 |
-| v7 | @assistant-ui/ai-sdk | ai@^7, @ai-sdk/react@^4 |
+| `ai` | `@ai-sdk/react` | Adapter | Web package |
+| --- | --- | --- | --- |
+| 7 | 4 | `@assistant-ui/ai-sdk` | 0.15 or 0.16 |
+| 6 | 3 | `@assistant-ui/react-ai-sdk@1.3.40` | 0.14.26, with `@assistant-ui/tap@0.9.12` |
+| 5 | 2 | `@assistant-ui/react-ai-sdk@1.1.21` | a version from the same period; keep the lockfile |
+| 4 | none | `@assistant-ui/react-data-stream` | current |
 
-The v4, v5, and v6 integrations are legacy and receive no new features. New work targets v7. A v4 application uses useDataStreamRuntime and the data-stream response protocol, not the current AI SDK adapter.
+`@assistant-ui/react-ai-sdk` 1.4.6 and later only re-exports `@assistant-ui/ai-sdk`. Replace the import when you touch the file:
 
-## v4 and v5 to v6
+```tsx
+// Before
+import { useChatRuntime } from "@assistant-ui/react-ai-sdk";
+```
 
-Move v4 through the v5 package APIs before adopting the v6 runtime shape. v4’s data-stream adapter is not a drop-in v6 runtime.
+```tsx
+import { useChatRuntime } from "@assistant-ui/ai-sdk";
+```
 
-| Area | v4 or v5 | v6 |
-| --- | --- | --- |
-| AI package | ai@^4 or ai@^5 | ai@^6 |
-| React package | v4 has no @ai-sdk/react pin, v5 uses @ai-sdk/react@^2 | @ai-sdk/react@^3 |
-| Runtime package | @assistant-ui/react-data-stream or @assistant-ui/react-ai-sdk@1.1.21 | @assistant-ui/react-ai-sdk@1.3.40 |
-| Runtime hook | useDataStreamRuntime or useChatRuntime | useChatRuntime |
-| Message type | untyped v4 messages or Message | UIMessage |
-| Message conversion | synchronous convertToModelMessages in v5 | await convertToModelMessages |
-| Tool schema | parameters: z.object({...}) | inputSchema: zodSchema(z.object({...})) |
-| Stream response | toDataStreamResponse() | toUIMessageStreamResponse() |
+## Stay on an older major
+
+If the project cannot move yet, keep its lockfile and pin the assistant-ui packages exactly, without `^`. `@assistant-ui/tap` is an indirect dependency, but with 0.9.13 or later web 0.14 stops showing new messages, so pin it too. For AI SDK 6:
+
+```bash
+npm install --save-exact @assistant-ui/react@0.14.26 @assistant-ui/react-ai-sdk@1.3.40 @assistant-ui/tap@0.9.12
+npm install ai@^6 @ai-sdk/react@^3
+```
+
+For React Native use `@assistant-ui/react-native@0.1.29`, and for Ink `@assistant-ui/react-ink@0.0.31`. Do not run `assistant-ui update` in that project, because it installs `@latest` for everything.
+
+AI SDK 4 emits the data stream protocol, which `useDataStreamRuntime` from `@assistant-ui/react-data-stream` still reads. If a proxy strips the `x-vercel-ai-data-stream` header, pass `protocol: "data-stream"`.
+
+The older lines receive no features. Treat a pin as a pause, not as a destination.
+
+## Migrate to 7
+
+1. Commit, then move one major at a time: 4 to 5, 5 to 6, 6 to 7. Each step has a codemod set.
+
+   ```bash
+   npm install ai@^7 @ai-sdk/react@^4 @ai-sdk/openai@latest
+   npx @ai-sdk/codemod v7
+   ```
+
+   Update every `@ai-sdk/*` package in the project, not only the ones above.
+2. Read the guide that ships with the installed package: `node_modules/ai/docs/08-migration-guides/`. It matches the installed version, unlike a web search result.
+3. Swap the adapter: `npm uninstall @assistant-ui/react-ai-sdk && npm install @assistant-ui/ai-sdk`, and `@assistant-ui/react-data-stream` with `useDataStreamRuntime` if the project came from 4.
+4. Run `npx assistant-ui@latest update`.
+5. Rewrite the route and client as below.
+
+AI SDK 7 is ESM only and raises the minimum Node.js version; check the "All Packages" section of its guide against the deployment target.
+
+## What changes in an assistant-ui route
 
 ```ts
 // Before
-const result = streamText({
-  model,
-  messages: convertToModelMessages(messages),
-  tools: {
-    weather: tool({ parameters: z.object({ city: z.string() }) }),
-  },
-});
-return result.toDataStreamResponse();
+export async function POST(req: Request) {
+  const { messages, system, tools } = await req.json();
+  const result = streamText({
+    model: openai("gpt-6-luna"),
+    system,
+    messages: convertToModelMessages(messages),
+    tools: { ...frontendTools(tools), get_weather },
+    maxSteps: 5,
+  });
+  return result.toUIMessageStreamResponse();
+}
 ```
 
-```ts
-// After
-const result = streamText({
-  model,
-  messages: await convertToModelMessages(messages),
-  tools: {
-    weather: tool({ inputSchema: zodSchema(z.object({ city: z.string() })) }),
-  },
-});
-return result.toUIMessageStreamResponse();
-```
-
-AI SDK v6 supports multi-step calls with stopWhen: stepCountIs(n). Without stopWhen, it runs one inference step. The v6 server-side approval model uses a tool-level needsApproval field; replace that approval mechanism when moving to v7.
-
-## v6 to v7
-
-Keep await convertToModelMessages and inputSchema while changing the package majors, package name, response construction, and approval configuration.
-
-| Area | v6 | v7 |
-| --- | --- | --- |
-| AI packages | ai@^6 and @ai-sdk/react@^3 | ai@^7 and @ai-sdk/react@^4 |
-| assistant-ui package | @assistant-ui/react-ai-sdk@1.3.40 | @assistant-ui/ai-sdk |
-| Message conversion | await convertToModelMessages(messages) | await convertToModelMessages(messages) |
-| Tool schema | inputSchema: zodSchema(z.object({...})) or inputSchema: z.object({...}) | inputSchema: zodSchema(z.object({...})) or inputSchema: z.object({...}) |
-| Agent loop | stopWhen: stepCountIs(n) | stopWhen: stepCountIs(n) |
-| Response | result.toUIMessageStreamResponse() | createUIMessageStreamResponse({ stream: toUIMessageStream({ stream: result.stream }) }) |
-| Approval | tool-level needsApproval | call-level toolApproval |
-
-The old adapter package still re-exports the new API for older installs, but v7 source imports from @assistant-ui/ai-sdk.
-
-## Current v7 route
-
-```ts
-// After
+```ts title="app/api/chat/route.ts"
 import { openai } from "@ai-sdk/openai";
+import { frontendTools } from "@assistant-ui/ai-sdk";
 import {
   convertToModelMessages,
   createUIMessageStreamResponse,
-  stepCountIs,
+  isStepCount,
   streamText,
-  toUIMessageStream,
   tool,
-  zodSchema,
+  toUIMessageStream,
 } from "ai";
 import { z } from "zod";
 
-export async function POST(request: Request) {
-  const { messages } = await request.json();
+export async function POST(req: Request) {
+  const { messages, system, tools } = await req.json();
+
+  const aiSDKTools = {
+    ...frontendTools(tools ?? {}),
+    get_weather: tool({
+      description: "Get the weather for a city.",
+      inputSchema: z.object({ city: z.string() }),
+      execute: async ({ city }) => ({ city, temperature: 21 }),
+    }),
+  };
+
   const result = streamText({
-    model: openai("gpt-5.6-luna"),
-    messages: await convertToModelMessages(messages),
-    tools: {
-      weather: tool({
-        inputSchema: zodSchema(z.object({ city: z.string() })),
-        execute: async ({ city }) => ({ city }),
-      }),
-    },
-    stopWhen: stepCountIs(5),
+    model: openai("gpt-6-luna"),
+    instructions: system,
+    messages: await convertToModelMessages(messages, { tools: aiSDKTools }),
+    tools: aiSDKTools,
+    stopWhen: isStepCount(5),
+    experimental_toolApprovalSecret: process.env.TOOL_APPROVAL_SECRET,
+    abortSignal: req.signal,
   });
 
   return createUIMessageStreamResponse({
@@ -115,28 +121,54 @@ export async function POST(request: Request) {
 }
 ```
 
-The v7 frontend imports useChatRuntime from @assistant-ui/ai-sdk. AssistantChatTransport remains the default and forwards system messages and frontend tools to the backend. A custom non-AssistantChatTransport opts out of that forwarding.
+| Older code | AI SDK 7 | Since |
+| --- | --- | --- |
+| `parameters` on `tool()` | `inputSchema` | 5 |
+| `maxSteps: n` | `stopWhen: isStepCount(n)` | 5, helper named `stepCountIs` until 7 |
+| `result.toDataStreamResponse()` | the response helpers below | 5 |
+| `convertToModelMessages(messages)` | `await convertToModelMessages(messages, { tools })` | 6 |
+| `system` option | `instructions` | 7 |
+| `needsApproval` on the tool | `toolApproval` on `streamText`, returning `"user-approval"` or `undefined` | 7 |
+| `result.toUIMessageStreamResponse(options)` | `createUIMessageStreamResponse({ stream: toUIMessageStream({ stream: result.stream }) })`. Options about the content (`messageMetadata`, `sendReasoning`, `onError`, `originalMessages`) go to `toUIMessageStream`, options about the response (`headers`, `status`, `consumeSseStream`) to `createUIMessageStreamResponse` | 7 |
+| `result.fullStream` | `result.stream` | 7 |
+| `onFinish`, `onStepFinish` | `onEnd`, `onStepEnd` | 7 |
+| `experimental_telemetry` | `telemetry`, with OpenTelemetry in `@ai-sdk/otel` | 7 |
 
-## Approval gates
+Three of these fail quietly or late:
 
-In v7, toolApproval is configured on streamText instead of declaring needsApproval on each tool. The client useChat call needs sendAutomaticallyWhen: lastAssistantMessageIsCompleteWithApprovalResponses so it posts the decision back to the route. In a toolkit renderer, approval.approved is undefined while awaiting a choice, true after approval, and false after rejection. Call respondToApproval(response) to answer.
+- **`convertToModelMessages` without `await`** passes a promise to `streamText`.
+- **`convertToModelMessages` without `tools`** works, but every `toModelOutput` is skipped on results that come back from the client, so the model sees raw values.
+- **System messages inside `messages`** are rejected by default in 7. Move them to `instructions`, and filter them out of old stored threads.
 
-```ts
-// After
-const result = streamText({
-  model,
-  messages: await convertToModelMessages(messages),
-  tools: {
-    deploy: tool({
-      inputSchema: z.object({ target: z.string() }),
-      execute: async ({ target }) => ({ deployed: target }),
-    }),
-  },
-  toolApproval: {
-    deploy: (input) =>
-      input.target === "production" ? "user-approval" : "not-applicable",
-  },
+The request body still calls the field `system`, because that is what `AssistantChatTransport` sends. Only the `streamText` option changed its name. The deprecated forms from the last rows still run on 7, so they can wait for a second pass.
+
+## What changes on the client
+
+`useChatRuntime` takes a transport instead of `api`:
+
+```tsx
+// Before
+const runtime = useChatRuntime({ api: "/api/chat", headers });
+```
+
+```tsx
+import { AssistantChatTransport, useChatRuntime } from "@assistant-ui/ai-sdk";
+
+const runtime = useChatRuntime({
+  transport: new AssistantChatTransport({
+    api: "/api/chat",
+    headers: { "x-app": "web" },
+  }),
 });
 ```
 
-For the complete current runtime shape, read [the AI SDK v7 guide](https://www.assistant-ui.com/docs/runtimes/ai-sdk/v7). For legacy pins and behavior, read [the overview](https://www.assistant-ui.com/docs/runtimes/ai-sdk/overview).
+With no options, `useChatRuntime()` posts to `/api/chat`. Use `AssistantChatTransport` rather than the AI SDK's `DefaultChatTransport`, which does not forward frontend tools and system instructions.
+
+If the route used `needsApproval`, answers still arrive the same way: keep `sendAutomaticallyWhen: lastAssistantMessageIsCompleteWithApprovalResponses` on the client, and set `TOOL_APPROVAL_SECRET` for the route above. Every route with server tools needs it, because without it the server runs any approved call in the posted history, also one the model never made.
+
+## Stored messages
+
+- AI SDK 5 and later store `UIMessage` objects with `parts`. AI SDK 4 messages have `content` and `toolInvocations`, so convert stored rows once, following the 5.0 data guide in `node_modules/ai/docs/08-migration-guides/`.
+- Threads in Assistant Cloud keep the `ai-sdk/v6` format name on AI SDK 7. The name identifies the stored shape, not the installed version. Do not rename it.
+
+Current setup in full: [setup, AI SDK](../../setup/references/ai-sdk.md).

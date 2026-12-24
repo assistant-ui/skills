@@ -1,315 +1,390 @@
-# useExternalStoreRuntime
+# ExternalStoreRuntime
 
-`ExternalStoreRuntime` bridges an existing state store (redux, zustand, tanstack-query, or anywhere else you already keep messages) with assistant-ui. You provide messages and callbacks; the runtime renders whatever you give it, and UI features turn on based on which callbacks are present. If you do not already have a store, [`useLocalRuntime`](./local-runtime.md) is lower friction.
+`useExternalStoreRuntime(adapter)` shows messages that you keep. The runtime renders what you pass and calls your handlers when the user sends, edits, regenerates or stops; you change your store, and the change comes back as new props.
+
+Choose it when another part of the app needs the messages, or when a server owns the transcript. Otherwise [LocalRuntime](./local-runtime.md) is less work.
 
 ## Contents
 
-- [Quickstart](#quickstart)
-- [Handler matrix](#handler-matrix)
-- [Message conversion and join strategy](#message-conversion-and-join-strategy)
-- [Streaming and editing](#streaming-and-editing)
-- [Branching](#branching)
-- [Tool calling and approvals](#tool-calling-and-approvals)
-- [Attachments, speech, and feedback](#attachments-speech-and-feedback)
-- [Refetching the open thread](#refetching-the-open-thread)
-- [Queueing messages during a run](#queueing-messages-during-a-run)
-- [Multi-thread](#multi-thread)
-- [Working with external messages](#working-with-external-messages)
-- [API reference](#api-reference)
+- [A complete store](#a-complete-store)
+- [Handlers](#handlers)
+- [Converting messages](#converting-messages)
+- [Tools and approvals](#tools-and-approvals)
+- [Cancelling](#cancelling)
+- [Saving and loading](#saving-and-loading)
+- [Branches that survive a reload](#branches-that-survive-a-reload)
+- [Resuming a run the server still has](#resuming-a-run-the-server-still-has)
+- [Paging, queue and several threads](#paging-queue-and-several-threads)
+- [Troubleshooting](#troubleshooting)
 
-## Quickstart
+## A complete store
 
-```tsx title="app/MyRuntimeProvider.tsx"
-"use client";
+The example uses Zustand; any store with an immutable update and a way to read the latest value works the same. It streams, stops, edits, regenerates, runs browser tools and saves after each change. The backend here sends, on every line, all parts of the reply so far. If yours sends deltas, fold them as the adapter in [local-runtime](./local-runtime.md#the-adapter) does.
 
-import { useState, type ReactNode } from "react";
-import {
-  useExternalStoreRuntime,
-  type ThreadMessageLike,
-  type AppendMessage,
-  AssistantRuntimeProvider,
-} from "@assistant-ui/react";
+```ts title="lib/chat-store.ts"
+import type { ThreadMessageLike } from "@assistant-ui/react";
+import { create } from "zustand";
 
-type MyMessage = { role: "user" | "assistant"; content: string };
+export type ChatPart = Exclude<ThreadMessageLike["content"], string>[number];
 
-const convertMessage = (message: MyMessage): ThreadMessageLike => ({
-  role: message.role,
-  content: [{ type: "text", text: message.content }],
+export type ChatMessage = {
+  id: string;
+  role: "user" | "assistant";
+  createdAt: string;
+  parts: readonly ChatPart[];
+  outcome?: "stopped" | "failed";
+};
+
+export const useChatStore = create(() => ({
+  conversationId: "",
+  messages: [] as readonly ChatMessage[],
+  isLoading: true,
+  isRunning: false,
+}));
+
+const { getState: read, setState: write } = useChatStore;
+const urlOf = (id: string) => `/api/conversations/${encodeURIComponent(id)}`;
+let active: AbortController | undefined;
+
+export const createMessage = (
+  role: ChatMessage["role"],
+  parts: readonly ChatPart[] = [],
+): ChatMessage => ({
+  id: crypto.randomUUID(),
+  role,
+  createdAt: new Date().toISOString(),
+  parts,
 });
 
-export function MyRuntimeProvider({ children }: Readonly<{ children: ReactNode }>) {
-  const [isRunning, setIsRunning] = useState(false);
-  const [messages, setMessages] = useState<MyMessage[]>([]);
+// The backend sends all parts of the reply so far on every line.
+async function* streamReply(
+  messages: readonly ChatMessage[],
+  signal: AbortSignal,
+) {
+  const response = await fetch("/api/agent", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ messages }),
+    signal,
+  });
+  if (!response.ok || !response.body)
+    throw new Error(`The agent returned ${response.status}`);
+  const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
+  let buffer = "";
+  for (;;) {
+    const { done, value } = await reader.read();
+    const lines = (buffer + (value ?? "")).split("\n");
+    buffer = done ? "" : lines.pop()!;
+    for (const line of lines)
+      if (line.trim()) yield JSON.parse(line) as readonly ChatPart[];
+    if (done) return;
+  }
+}
 
-  const onNew = async (message: AppendMessage) => {
-    if (message.content[0]?.type !== "text") throw new Error("Only text messages are supported");
-    setMessages((prev) => [...prev, { role: "user", content: message.content[0].text }]);
-    setIsRunning(true);
-    const assistant = await backendApi(message.content[0].text);
-    setMessages((prev) => [...prev, assistant]);
-    setIsRunning(false);
+export const loadConversation = async (conversationId: string) => {
+  active?.abort();
+  active = undefined;
+  write({ conversationId, messages: [], isLoading: true, isRunning: false });
+  const response = await fetch(urlOf(conversationId));
+  if (!response.ok) throw new Error("Could not load the conversation");
+  const messages: ChatMessage[] = await response.json();
+  if (read().conversationId === conversationId)
+    write({ messages, isLoading: false });
+};
+
+export const setMessages = async (messages: readonly ChatMessage[]) => {
+  write({ messages });
+  const response = await fetch(urlOf(read().conversationId), {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(messages),
+  });
+  if (!response.ok) console.error("Could not save the conversation");
+};
+
+// Answers `history`, or continues `reply` after its tool calls got results.
+export const run = async (
+  history: readonly ChatMessage[],
+  reply = createMessage("assistant"),
+) => {
+  active?.abort();
+  const controller = new AbortController();
+  active = controller;
+  const publish = (next: ChatMessage) => {
+    reply = next;
+    if (active === controller) write({ messages: [...history, reply] });
   };
 
-  const runtime = useExternalStoreRuntime({ isRunning, messages, convertMessage, onNew });
+  write({
+    messages: reply.parts.length > 0 ? [...history, reply] : history,
+    isRunning: true,
+  });
+  try {
+    const sent = reply.parts.length > 0 ? [...history, reply] : history;
+    for await (const parts of streamReply(sent, controller.signal))
+      publish({ ...reply, parts });
+  } catch {
+    if (!controller.signal.aborted) publish({ ...reply, outcome: "failed" });
+    else if (reply.parts.length > 0) publish({ ...reply, outcome: "stopped" });
+  }
+  if (active !== controller) return;
+  write({ isRunning: false });
+  await setMessages(read().messages);
+};
 
-  return <AssistantRuntimeProvider runtime={runtime}>{children}</AssistantRuntimeProvider>;
+export const stop = () => active?.abort();
+
+export const addToolResult = (
+  messageId: string,
+  toolCallId: string,
+  result: unknown,
+  isError: boolean,
+) => {
+  const { messages } = read();
+  const index = messages.findIndex((message) => message.id === messageId);
+  const reply = messages[index];
+  if (!reply) return;
+  const parts = reply.parts.map((part) =>
+    part.type === "tool-call" && part.toolCallId === toolCallId
+      ? { ...part, result, isError }
+      : part,
+  );
+  const next = { ...reply, parts };
+  const isOpen = parts.some(
+    (part) => part.type === "tool-call" && part.result === undefined,
+  );
+  if (isOpen || index < messages.length - 1)
+    return setMessages(messages.map((m) => (m === reply ? next : m)));
+  return run(messages.slice(0, index), next);
+};
+```
+
+```tsx title="app/chat-runtime-provider.tsx"
+"use client";
+
+import {
+  AssistantRuntimeProvider,
+  useExternalStoreRuntime,
+  type AppendMessage,
+  type ThreadMessageLike,
+} from "@assistant-ui/react";
+import { useEffect, type ReactNode } from "react";
+import {
+  addToolResult,
+  createMessage,
+  loadConversation,
+  run,
+  setMessages,
+  stop,
+  useChatStore,
+  type ChatMessage,
+} from "@/lib/chat-store";
+
+const STATUS = {
+  stopped: { type: "incomplete", reason: "cancelled" },
+  failed: { type: "incomplete", reason: "error", error: "The reply failed." },
+} as const;
+
+const convertMessage = (message: ChatMessage): ThreadMessageLike => ({
+  id: message.id,
+  role: message.role,
+  createdAt: new Date(message.createdAt),
+  content: message.parts,
+  ...(message.outcome && { status: STATUS[message.outcome] }),
+});
+
+const upTo = (parentId: string | null) => {
+  const { messages } = useChatStore.getState();
+  return messages.slice(0, messages.findIndex((m) => m.id === parentId) + 1);
+};
+
+const send = (message: AppendMessage) =>
+  run([...upTo(message.parentId), createMessage("user", message.content)]);
+
+export function ChatRuntimeProvider({
+  conversationId,
+  children,
+}: {
+  conversationId: string;
+  children: ReactNode;
+}) {
+  const messages = useChatStore((s) => s.messages);
+  const isRunning = useChatStore((s) => s.isRunning);
+  const isLoading = useChatStore((s) => s.isLoading);
+
+  useEffect(() => {
+    loadConversation(conversationId).catch(console.error);
+  }, [conversationId]);
+
+  const runtime = useExternalStoreRuntime({
+    messages,
+    convertMessage,
+    isRunning,
+    isLoading,
+    isSendDisabled: isLoading,
+    setMessages,
+    onNew: send,
+    onEdit: send,
+    onReload: (parentId) => run(upTo(parentId)),
+    onCancel: async () => stop(),
+    onAddToolResult: (o) =>
+      addToolResult(o.messageId, o.toolCallId, o.result, o.isError),
+    unstable_enableToolInvocations: true,
+  });
+
+  return (
+    <AssistantRuntimeProvider runtime={runtime}>
+      {children}
+    </AssistantRuntimeProvider>
+  );
 }
 ```
 
-Render `Thread` from `@/components/assistant-ui/elements/thread.aui` beneath the provider.
+Render `Thread` inside `ChatRuntimeProvider`. To register tools, pass `config={AuiConfig({ tools: Tools({ toolkit }) })}` to `AssistantRuntimeProvider`.
 
-## Handler matrix
+Keep two properties when you adapt it. Handlers read the store when they run, not the `messages` of the render that created them, so a slow request never writes over newer messages. And a run writes only while it is the active one, so a late chunk of an earlier reply cannot reach the thread.
 
-Each handler enables one UI feature; nothing else derives a capability from an explicit option.
+## Handlers
 
-| Handler | Enables |
-|---------|---------|
-| `onNew` | Sending new user messages (required) |
-| `setMessages` | Branch switching |
-| `onEdit` | Message edit button |
-| `onReload` | Regenerate button |
-| `onCancel` | Cancel button while generating |
-| `onRefetchThread` | `aui.threads.reloadMainThread()` refetching the open thread in place |
-| `onAddToolResult` | Client-side tool result handoff |
-| `onRespondToToolApproval` | The Allow / Deny click on a server-side approval gate |
-| `onResume` | Resuming an interrupted run (for example after a page reload mid-generation) |
-| `onResumeToolCall` | Resuming a suspended human-in-the-loop tool call |
-| `queue` | Queueing messages sent while a run is in progress |
+Only `onNew` is required. A feature without its handler is hidden or disabled.
 
-## Message conversion and join strategy
+| Handler | Turns on |
+| --- | --- |
+| `onNew(message)` | Sending |
+| `setMessages(messages)` | Branch switching, deleting, and returning an unanswered question to the composer on cancel |
+| `onEdit(message)` | Editing a user message. `message.parentId` is the message before the edited one. |
+| `onReload(parentId, config)` | Regenerating. Answer again from `parentId`, dropping what follows it. |
+| `onCancel()` | The stop button |
+| `onDelete(messageId)` | Deleting through your store instead of `setMessages` |
+| `onAddToolResult(options)` | Results from tool UI and browser tools |
+| `onRespondToToolApproval(options)` | Allow and deny on an approval |
+| `onRefetchThread()` | `aui.threads.reloadMainThread()` in place |
+| `onImport(messages)` | `aui.thread.import()` |
+| `onVoiceTranscript(message)` | Keeping what was said in a voice session |
 
-Two ways to convert your message shape into `ThreadMessageLike`. Inline, on the runtime options directly:
+- `onNew` and `onEdit` get an `AppendMessage`. Attachments are in `message.attachments`, not in `content`. If your app calls `append` with `startRun: false` or a role other than `user`, add the message without starting a reply.
+- Throw `new MessageNotSentError()` from `onNew` when nothing reached the backend, and the draft returns to the composer. After any other error it does not, so show the failure in the thread.
+- State goes in as fields: `isRunning`, `isLoading`, `isDisabled` (blocks typing, sending and editing) and `isSendDisabled` (blocks sending only, for example while the user's settings load), plus `suggestions` and `extras`.
 
-```tsx
-const runtime = useExternalStoreRuntime({
-  messages: myMessages,
-  convertMessage: (message: MyMessage): ThreadMessageLike => ({
-    role: message.role,
-    content: [{ type: "text", text: message.text }],
-    id: message.id,
-    createdAt: new Date(message.timestamp),
-  }),
-  onNew,
-});
-```
+## Converting messages
 
-Or through `useExternalMessageConverter`, which additionally accepts a `joinStrategy` for merging adjacent assistant messages:
+`convertMessage` maps one of your messages to `ThreadMessageLike`. Define it outside the component: converted messages are cached, and a new function on every render throws the cache away.
 
-```tsx
+- **Give every message a stable `id`.** Without one it is numbered by position, and editing, branching and paging in older messages lose their place.
+- Pass new objects for changed messages. A message mutated in place keeps its cached conversion, so the screen does not change.
+- Leave `status` out for normal replies. The runtime derives `running` for the last reply while `isRunning` is true, `requires-action` while a tool call has no result, and `complete` otherwise. Set it for replies that were stopped or failed.
+- In assistant messages, blank text parts are dropped, and so are images whose `image` is not an `https:`, `blob:` or `data:image/` URL.
+- Return the files of a user message as `attachments`, in the shape `onNew` received.
+
+If your backend splits one reply over several records, for example a tool call, its result and a text, convert with `useExternalMessageConverter`. It joins neighboring assistant records into one reply and matches results by `toolCallId`:
+
+```tsx title="app/use-converted-messages.ts"
 import { useExternalMessageConverter } from "@assistant-ui/react";
 
-const convertedMessages = useExternalMessageConverter({
-  callback: (message: MyMessage): ThreadMessageLike => ({
-    role: message.role,
-    content: [{ type: "text", text: message.text }],
-    id: message.id,
-  }),
-  messages,
-  isRunning: false,
-  joinStrategy: "concat-content", // default; "none" keeps adjacent assistant messages separate
-});
+type AgentRecord =
+  | { id: string; type: "user" | "assistant"; text: string }
+  | { id: string; type: "result"; callId: string; output: string };
 
-const runtime = useExternalStoreRuntime({ messages: convertedMessages, onNew });
+const convertRecord: useExternalMessageConverter.Callback<AgentRecord> = (
+  record,
+) =>
+  record.type === "result"
+    ? { role: "tool", toolCallId: record.callId, result: record.output }
+    : { id: record.id, role: record.type, content: record.text };
+
+export const useConvertedMessages = (
+  messages: AgentRecord[],
+  isRunning: boolean,
+) =>
+  useExternalMessageConverter({ callback: convertRecord, messages, isRunning });
 ```
 
-## Streaming and editing
+Pass the result as `messages` and leave `convertMessage` out. `setMessages` then receives converted messages; `getExternalStoreMessages(message)` returns the records behind each of them.
 
-Stream by mutating the assistant message in place, keyed by an id you generated at dispatch:
+## Tools and approvals
 
-```tsx
-const onNew = async (message: AppendMessage) => {
-  setMessages((prev) => [...prev, { role: "user", content: message.content, id: generateId() }]);
-  setIsRunning(true);
+A tool call is a part with `toolCallId`, `toolName` and `args`. Set `result` on the same part when it is known. Backend tools need nothing more.
 
-  const assistantId = generateId();
-  setMessages((prev) => [...prev, { role: "assistant", content: [{ type: "text", text: "" }], id: assistantId }]);
+- **Browser tools.** With `unstable_enableToolInvocations: true`, the runtime runs the `execute` of a matching toolkit entry once the reply that contains the call has ended, and hands the result to `onAddToolResult`. `isRunning` stays true for the UI while the tool works. Leave the option off if your backend runs the tools or your own code already executes them, or they run twice.
+- **Tools the user answers.** `addResult` in a tool UI ends in the same `onAddToolResult`.
+- **Approvals.** Put `approval: { id }` on the call and implement `onRespondToToolApproval({ approvalId, approved, reason })`. Send the decision to the backend, write `approved` into the part's `approval`, and let the backend continue. A rejected promise leaves the buttons usable for another try. A call with an approval is never executed in the browser.
 
-  const stream = await api.streamChat(message);
-  for await (const chunk of stream) {
-    setMessages((prev) =>
-      prev.map((m) => (m.id === assistantId ? { ...m, content: [{ type: "text", text: (m.content[0] as any).text + chunk }] } : m)),
-    );
-  }
-  setIsRunning(false);
-};
-```
+After a result, continue the run yourself, as `addToolResult` above does once no call is open.
 
-`onEdit` receives the edited `AppendMessage`; splice the store at the parent and push the new content:
+## Cancelling
 
-```tsx
-const onEdit = async (message: AppendMessage) => {
-  const index = messages.findIndex((m) => m.id === message.parentId) + 1;
-  const newMessages = [...messages.slice(0, index), { role: "user", content: message.content, id: message.id ?? generateId() }];
-  setMessages(newMessages);
-  setIsRunning(true);
-  const response = await api.chat(message);
-  setMessages([...newMessages, { role: "assistant", content: response.content, id: generateId() }]);
-  setIsRunning(false);
-};
-```
+`onCancel` stops your request. The runtime then settles the thread:
 
-## Branching
+- With text already received, the reply stays as your store has it. Record that it was stopped, or it looks complete.
+- With no reply yet and `setMessages` present, the runtime takes a plain text question out of the thread, puts its text back into an empty composer and calls `setMessages` with the shorter list. Do not remove the message yourself.
 
-The plain `messages` array assumes each message's parent is the previous one. For branching (multiple regenerations of the same turn), build an `ExportedMessageRepository` and import it:
+This is why the store above adds the reply on its first content and not when the request starts. While `isRunning` is true and the last message is the user's, the runtime shows a placeholder reply on its own.
+
+A backend that delivers late tool calls from a stopped run should also set `activeRunId` on the adapter and `metadata.runId` on its messages, so those calls are not executed.
+
+## Saving and loading
+
+You own persistence. The example saves the whole list after each run and each change made by the runtime.
+
+- Set `isLoading: true` until the stored messages are in. It shows the loading state, and it marks the tool calls in them as history. Without it, an unanswered browser tool from an earlier visit is executed again.
+- Nothing here reads a `history` adapter. Load and save through your store.
+- Do not save after a failed load. The example leaves `isLoading` and `isSendDisabled` on, so an empty list never replaces a conversation that exists.
+
+## Branches that survive a reload
+
+With `messages`, the runtime remembers replaced messages for the session, so the branch picker works after an edit or a regeneration, but your store only holds the visible path. To keep every branch, store each message with its `parentId` and pass the tree as `messageRepository` instead of `messages`:
 
 ```tsx
-import { ExportedMessageRepository, useExternalStoreRuntime } from "@assistant-ui/react";
+import {
+  ExportedMessageRepository,
+  useExternalStoreRuntime,
+  type ThreadMessage,
+} from "@assistant-ui/react";
+import { useMemo } from "react";
 
-const repo = ExportedMessageRepository.fromBranchableArray(
-  backendMessages.map((m) => ({ message: { id: m.id, role: m.role, content: m.content }, parentId: m.parentId })),
-  { headId: "asst-1" },
+// stored: { parentId, message: ThreadMessageLike }[], parents first
+const messageRepository = useMemo(
+  () => ExportedMessageRepository.fromBranchableArray(stored, { headId }),
+  [stored, headId],
 );
-
-runtime.thread.import(repo);
-```
-
-Each message needs an explicit `id` and `parentId`; messages sharing a `parentId` create branches, and parents must appear before children. `thread.export()` captures the current thread, including its full branch tree, as the same serializable shape for round-tripping through persistence.
-
-If you store the branch tree outside assistant-ui, persist the selected head via `messageRepository.headId` and pass it back on load. `setMessages` still performs the branch switch; the unstable `unstable_onBranchChange({ headId, visibleMessageIds })` is an additional signal that fires only after an explicit `switchToBranch` action (such as a `BranchPicker` click), not on adapter resync, append, edit, reload, or while running.
-
-## Tool calling and approvals
-
-Match a tool result to its call by `toolCallId`:
-
-```tsx
-const onAddToolResult = (options: AddToolResultOptions) => {
-  setMessages((prev) =>
-    prev.map((message) =>
-      message.id === options.messageId
-        ? { ...message, content: message.content.map((part) => (part.type === "tool-call" && part.toolCallId === options.toolCallId ? { ...part, result: options.result } : part)) }
-        : message,
-    ),
-  );
-};
-
-const runtime = useExternalStoreRuntime({ messages, onNew, onAddToolResult });
-```
-
-Server-side approval gates (see the [tools](../../tools/SKILL.md) skill) use a separate handler, `onRespondToToolApproval`, distinct from a plain tool result. The click flows back with the id you attached to the `approval` field on the tool part:
-
-```tsx
-const runtime = useExternalStoreRuntime({
-  messages,
-  onNew,
-  onRespondToToolApproval: async ({ approvalId, approved, reason }) => {
-    await server.respondToApproval(approvalId, approved, reason);
+const runtime = useExternalStoreRuntime<ThreadMessage>({
+  messageRepository,
+  setMessages: (messages) => setHeadId(messages.at(-1)?.id ?? null),
+  onDelete: (messageId) => {
+    const parentId =
+      stored.find((item) => item.message.id === messageId)?.parentId ?? null;
+    setStored((items) =>
+      items
+        .filter((item) => item.message.id !== messageId)
+        .map((item) =>
+          item.parentId === messageId ? { ...item, parentId } : item,
+        ),
+    );
+    if (headId === messageId) setHeadId(parentId);
   },
+  onNew,
 });
 ```
 
-## Attachments, speech, and feedback
+Every message needs an `id`. `headId` is the last message of the visible branch, and `setMessages` reports the new path when the user switches. It also enables deleting, so this form needs `onDelete`: moving the head alone would bring a deleted message back.
 
-Every adapter uses the shared contract from [adapters.md](./adapters.md); register as many as your product needs under the same `adapters` map:
+## Resuming a run the server still has
 
-```tsx
-const runtime = useExternalStoreRuntime({
-  messages,
-  onNew,
-  adapters: {
-    attachments: myAttachmentAdapter,
-    speech: mySpeechAdapter,
-    feedback: myFeedbackAdapter,
-  },
-});
-```
+Set `canResume: true` only while the backend holds a run it can replay for the open thread, and implement `onResume` to reconnect to it, writing into the same assistant message. `s.thread.canResume` then turns true when nothing is running, and `ComposerPrimitive.Resume` offers it as long as the composer is empty. Clear the flag when the run finishes, expires, or the thread changes. An ordinary cancelled reply is not resumable.
 
-`speech` and `feedback` behave identically to their `LocalRuntime` counterparts: providing `adapters.speech` turns on `capabilities.speech` and the message action bar's speak button, and `adapters.feedback` turns on the thumbs up and down buttons. Neither has an `ExternalStoreRuntime`-specific option; `history` is the one adapter this runtime does not use; since you already own the message array, persist it through your own store instead.
+## Paging, queue and several threads
 
-## Refetching the open thread
+- **Long conversations.** Load the latest page first, set `hasEarlier` while older messages exist, and prepend them in `onLoadEarlier`, to the store's current messages. `ThreadPrimitive.LoadEarlier` is the button, and the viewport keeps its place.
+- **Sending during a run.** The composer cannot send while `isRunning` is true. `createMessageQueue({ run })` builds an adapter for the `queue` option, which holds messages between `notifyBusy()` and `notifyIdle()`. The full wiring is in the [external store guide](https://www.assistant-ui.com/docs/runtimes/custom/external-store).
+- **Several threads.** Pass `adapters: { threadList }`, see [threads in your own store](../../thread-list/references/remote-adapter.md#threads-in-your-own-store).
 
-`onRefetchThread` backs `aui.threads.reloadMainThread()`, which is distinct from `reload()` on the thread list (that one only refreshes list metadata) and from `onReload` (that one regenerates an assistant message). Use it when the open thread's server state changed out of band, for example a human-in-the-loop interrupt raised elsewhere or a stalled stream picked up by polling:
+## Troubleshooting
 
-```tsx
-useExternalStoreRuntime({
-  messages,
-  onNew,
-  onRefetchThread: async () => {
-    setMessages(await fetchMessages(threadId));
-  },
-});
-```
-
-`useAuiState((s) => s.thread.capabilities.refetchThread)` reports `true` when `onRefetchThread` is present, since the single and in-memory thread lists take this in-place path whenever it is supplied. A remote thread list without the equivalent server-side capability instead remounts the runtime hook, which discards unsent composer input; drive a refetch from a state change (such as an interrupt status), never a timer, and skip the call while `s.thread.isRunning` is true.
-
-## Queueing messages during a run
-
-By default, sending while the thread is running is disabled. Provide a `queue` adapter, most simply via `createMessageQueue`, to buffer a message sent mid-run and process it once the run settles. `createMessageQueue` owns the two-lane ordering: `steerItems` drain before `items`, and each lane drains in order.
-
-```tsx
-import { createMessageQueue, useExternalStoreRuntime } from "@assistant-ui/react";
-
-const [queue] = useState(() => createMessageQueue({ run: onNew }));
-const runtime = useExternalStoreRuntime({ messages, isRunning, onNew, queue: queue.adapter });
-
-const wasRunning = useRef(isRunning);
-useEffect(() => {
-  if (!wasRunning.current && isRunning) queue.notifyBusy();
-  if (wasRunning.current && !isRunning) queue.notifyIdle();
-  wasRunning.current = isRunning;
-}, [isRunning, queue]);
-```
-
-The pending items are exposed on `composer.queue` and render through `ComposerPrimitive.Queue`. With `createMessageQueue`, cancelling pauses the queue for you; call `queue.clear()` inside your own `onCancel` if a cancel should drop the pending items instead of resuming them, and inside `onEdit` / `onReload` so stale items do not drain onto the new branch (those two are always host-owned).
-
-## Multi-thread
-
-`ExternalStoreRuntime` uses `ExternalStoreThreadListAdapter`, synchronous and inline rather than remote. See the [thread-list](../../thread-list/SKILL.md) skill for the contract and for keeping `currentThreadId` in sync with your store.
-
-## Working with external messages
-
-`getExternalStoreMessages` retrieves your original message object back out of any assistant-ui state:
-
-```tsx
-import { getExternalStoreMessages, useAuiState } from "@assistant-ui/react";
-
-const originalMessages = useAuiState((s) => getExternalStoreMessages(s.message));
-```
-
-It can return more than one original message for a single UI message, since assistant-ui merges adjacent assistant and tool messages for display. `bindExternalStoreMessage(threadMessage, originalMessage)` is the inverse, attaching your original message to a `ThreadMessage` you constructed by hand outside the built-in converter; both are experimental.
-
-## API reference
-
-### `ExternalStoreAdapter`
-
-| Field | Type | Notes |
-|-------|------|-------|
-| `messages` | `readonly T[]` | Required. |
-| `onNew` | `(message: AppendMessage) => Promise<void>` | Required. |
-| `isRunning` | `boolean` | Default `false`. Shows an optimistic assistant message and flows to `thread.isRunning`. |
-| `isDisabled` | `boolean` | Disables the whole composer, including typing. |
-| `isSendDisabled` | `boolean` | Blocks sending only; the input stays usable, edit composers are unaffected. |
-| `isLoading` | `boolean` | Shows a loading indicator instead of the composer. |
-| `suggestions` | `readonly ThreadSuggestion[]` | Suggested prompts. |
-| `extras` | `unknown` | Additional data readable via `runtime.extras`. |
-| `setMessages` | `(messages: readonly T[]) => void` | Required for branch switching. |
-| `unstable_onBranchChange` | `(event: ExternalStoreBranchChange) => void` | See Branching above; unstable. |
-| `onEdit` | `(message: AppendMessage) => Promise<void>` | Required for the edit feature. |
-| `onReload` | `(parentId: string \| null, config: StartRunConfig) => Promise<void>` | Required for regenerate. |
-| `onCancel` | `() => Promise<void>` | Cancel the current generation. |
-| `onRefetchThread` | `() => Promise<void>` | Drives `threads.reloadMainThread()`; see above. |
-| `onAddToolResult` | `(options: AddToolResultOptions) => Promise<void> \| void` | Adds a tool call result. |
-| `onRespondToToolApproval` | `(options: { approvalId: string; approved: boolean; reason?: string }) => Promise<void>` | Approval gate Allow / Deny. |
-| `onResume` | `(config: ResumeRunConfig) => Promise<void>` | Resume an interrupted run. |
-| `onResumeToolCall` | `(options: { toolCallId: string; payload: unknown }) => void` | Resume a suspended human-in-the-loop call. |
-| `messageRepository` | `ExportedMessageRepository` | Pre-built repository with branching history. |
-| `convertMessage` | `(message: T, index: number) => ThreadMessageLike` | Skip if `T` is already `ThreadMessage`. |
-| `adapters` | `object` | `attachments`, `speech`, `dictation`, `feedback`, `threadList`. |
-| `unstable_capabilities` | `object` | Currently just `{ copy?: boolean }`; unstable. |
-
-### `ThreadMessageLike`
-
-| Field | Type | Notes |
-|-------|------|-------|
-| `role` | `"user" \| "assistant" \| "system"` | Required. |
-| `content` | `string \| readonly MessagePart[]` | Required. `data-*` prefixed part types convert to `DataMessagePart` automatically. |
-| `id` | `string` | |
-| `createdAt` | `Date` | |
-| `status` | `MessageStatus` | Assistant messages only. |
-| `attachments` | `readonly CompleteAttachment[]` | User messages only. |
-| `metadata` | `object` | Arbitrary custom fields, plus `steps`. |
-
-## Related
-
-- [local-runtime.md](./local-runtime.md) -- the simpler core runtime when you do not already have a store
-- [adapters.md](./adapters.md) -- attachments, speech, dictation, feedback, suggestions
-- [../../thread-list/SKILL.md](../../thread-list/SKILL.md) -- `ExternalStoreThreadListAdapter` for multi-thread
+| Symptom | Cause and fix |
+| --- | --- |
+| New text does not appear | A message or the array was mutated. Create new ones. |
+| A reply overwrites newer messages | A handler used `messages` from its closure. Read the store inside the handler. |
+| Edit, regenerate, stop or branch controls are missing | The handler is not set. |
+| A stopped reply looks finished | `convertMessage` returns no `status` for it. |
+| The question leaves the thread on stop | Intended while no reply had started, see [Cancelling](#cancelling). |
+| Warning about a duplicate message id | Two messages share an id. The runtime keeps the last one. |

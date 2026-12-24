@@ -1,186 +1,225 @@
-# ThreadPrimitive
+# Thread and viewport
 
-The scrollable message container: viewport management, auto scroll, the messages iterator, and the welcome suggestions grid. `Root` renders a `<div>`, `Viewport` a scrollable `<div>`, and `Messages` iterates the thread's messages, resolved by role and edit state.
+`ThreadPrimitive.Root` marks one thread in the DOM, `Viewport` is the element that scrolls, `Messages` iterates the messages, and `ViewportFooter` holds the composer.
 
-## Parts
+## Contents
 
-| Part | Renders | Notes |
-|------|---------|-------|
-| `.Root` | `<div>` | Top level container; provides thread context. |
-| `.Viewport` | `<div>` | Scrollable area with auto scroll. See props below. |
-| `.ViewportProvider` | nothing | Viewport context without a scrollable element, for a custom scroll container. |
-| `.ViewportFooter` | `<div>` | Sticks to the bottom and registers its height with the auto scroll system. Put the composer here. |
-| `.Messages` | list | Renders one component per message via a children render function `{ message }`. |
-| `.MessageByIndex` | one message | `index` plus `components={{ Message }}`; memoized on index and `components` identity. |
-| `.Unstable_MessageById` | one message | `messageId` plus the same `components` surface; unknown ids render `null`. Experimental. |
-| `.ScrollToBottom` | `<button>` | Auto disabled when already at the bottom. |
-| `.Suggestions` | list | Renders the current suggestion set. See [suggestions.md](./suggestions.md). |
-| `.SuggestionByIndex` | one suggestion | `index` plus `components={{ Suggestion }}`. |
-| `.Suggestion` | `<button>` | Self contained suggestion with `prompt` and `send` props (legacy; prefer `Suggestions`). |
-| `.Empty` | conditional | Deprecated. Use `AuiIf` with `s.thread.isEmpty`. |
-| `.If` | conditional | Deprecated. Use `AuiIf`. |
+- [Scroll behavior](#scroll-behavior)
+- [Turn anchoring](#turn-anchoring)
+- [Footer insets](#footer-insets)
+- [Your own scroll container](#your-own-scroll-container)
+- [Reading and driving the scroll position](#reading-and-driving-the-scroll-position)
+- [Empty and loading states](#empty-and-loading-states)
+- [Earlier messages](#earlier-messages)
+- [Interrupted runs](#interrupted-runs)
+- [Floating chat](#floating-chat)
 
-## Viewport and auto scroll
+## Scroll behavior
 
-`Viewport` auto scrolls to the bottom as content streams in, unless the reader has scrolled up manually. Set `autoScroll={false}` to disable it outright.
+`Viewport` follows new content while the reader is at the bottom and stops following once they scroll up. Opening a disclosure inside a message (a closed `<details>`, or a control with `aria-expanded="false"` that opens no popup) pauses following, so an expanded tool card stays where the reader opened it. Scrolling back to the bottom, `ScrollToBottom`, a new run or a thread switch resumes it. For this to work, give your own collapsible triggers a correct `aria-expanded`.
+
+| Prop | Default | Effect |
+| --- | --- | --- |
+| `turnAnchor` | `"bottom"` | `"top"` pins the new question to the top; see below |
+| `autoScroll` | `true`, or `false` with `turnAnchor="top"` | Follow streaming content |
+| `scrollToBottomOnRunStart` | `true` | Jump down when a run starts; ignored with `turnAnchor="top"` |
+| `scrollToBottomOnInitialize` | `true` | Jump down when history first loads |
+| `scrollToBottomOnThreadSwitch` | `true` | Jump down when another thread is selected |
+| `topAnchorMessageClamp` | `{ tallerThan: "10em", visibleHeight: "6em" }` | How much of a tall question stays visible with `turnAnchor="top"` |
+
+`turnAnchor` and `topAnchorMessageClamp` are read once, when the viewport mounts. Remount it with a `key` to change them.
+
+## Turn anchoring
+
+With `turnAnchor="top"`, sending a message scrolls that message to the top of the viewport and the answer streams into the space below it. The styled `Thread` element uses this mode. Nothing else is needed: `MessagePrimitive.Root` registers the question and the answer, and the viewport adds a spacer after the answer so there is room to scroll.
 
 ```tsx
-<ThreadPrimitive.Viewport autoScroll={true}>
-  {/* messages */}
-</ThreadPrimitive.Viewport>
+import { ThreadPrimitive } from "@assistant-ui/react";
+
+export function AnchoredViewport({ children }: { children: React.ReactNode }) {
+  return (
+    <ThreadPrimitive.Viewport
+      turnAnchor="top"
+      topAnchorMessageClamp={{ tallerThan: "12em", visibleHeight: "4em" }}
+      className="flex min-h-0 flex-1 flex-col overflow-y-auto"
+    >
+      {children}
+    </ThreadPrimitive.Viewport>
+  );
+}
 ```
 
-With `turnAnchor="top"`, the latest user message anchors to the top of the viewport instead of the reply scrolling the page down, the layout the [Thread](https://www.assistant-ui.com/elements/thread) element uses by default. `MessagePrimitive.Root` registers the top anchor target automatically; no extra component is needed.
+- The clamp accepts plain `px`, `em` and `rem` lengths. Anything else, such as `calc()`, turns the clamp off.
+- Every message must render `MessagePrimitive.Root` and forward its ref, or the anchor has no element to measure.
+- The spacer is an extra element after the last message, with the attribute `data-aui-top-anchor-reserve`. A `:last-child` rule meant for the last message no longer matches it.
+
+## Footer insets
+
+`ViewportFooter` measures its own height plus its top margin and reports it to the viewport, so content that only the footer covers still counts as "at the bottom". It does not position itself; add `sticky bottom-0`. Several footers add up. A composer placed outside the viewport, in normal flow below it, needs no footer.
+
+## Your own scroll container
+
+To make an element you own the scroller, provide the viewport context and attach the auto-scroll ref to that element. `ViewportProvider` alone only shares state; it does not scroll anything.
 
 ```tsx
-<ThreadPrimitive.Viewport
-  turnAnchor="top"
-  topAnchorMessageClamp={{ tallerThan: "10em", visibleHeight: "6em" }}
->
-  {/* messages */}
-</ThreadPrimitive.Viewport>
-```
+import {
+  ThreadPrimitive,
+  useThreadViewportAutoScroll,
+} from "@assistant-ui/react";
 
-`topAnchorMessageClamp` controls how much of a long user message stays visible above the growing response: messages shorter than `tallerThan` stay fully visible, taller ones clip to `visibleHeight` of their bottom edge.
+function Scroller({ children }: { children: React.ReactNode }) {
+  const ref = useThreadViewportAutoScroll<HTMLDivElement>({
+    autoScroll: true,
+  });
 
-Three event specific flags layer on top of `autoScroll` (all default `true`): `scrollToBottomOnRunStart` (fires on `thread.runStart`), `scrollToBottomOnInitialize` (on `thread.initialize`), and `scrollToBottomOnThreadSwitch` (on `threads.selectionChanged`). When `autoScroll` is left unset it defaults to `true` for `turnAnchor="bottom"` and `false` for `turnAnchor="top"`.
-
-```tsx
-<ThreadPrimitive.Viewport
-  turnAnchor="top"
-  autoScroll={false}
-  scrollToBottomOnRunStart={true}
-  scrollToBottomOnThreadSwitch={true}
-  scrollToBottomOnInitialize={false}
->
-  <ThreadPrimitive.Messages>
-    {({ message }) => (message.role === "user" ? <UserMessage /> : <AssistantMessage />)}
-  </ThreadPrimitive.Messages>
-</ThreadPrimitive.Viewport>
-```
-
-## ViewportFooter and a custom scroll container
-
-`ViewportFooter` sticks to the bottom and reserves its own height so auto scroll accounts for it, which is where the composer belongs:
-
-```tsx
-<ThreadPrimitive.Viewport>
-  <ThreadPrimitive.Messages>{() => <MyMessage />}</ThreadPrimitive.Messages>
-  <ThreadPrimitive.ViewportFooter className="sticky bottom-0">
-    <MyComposer />
-  </ThreadPrimitive.ViewportFooter>
-</ThreadPrimitive.Viewport>
-```
-
-When you own the scroll container yourself (a Radix `ScrollArea`, a virtualized list, see [messages.md](./messages.md)), swap `Viewport` for `ViewportProvider`: it supplies the same context with no scrollable element of its own.
-
-```tsx
-<ThreadPrimitive.ViewportProvider>
-  <div className="flex-1 overflow-y-auto">
-    <ThreadPrimitive.Messages>{() => <MyMessage />}</ThreadPrimitive.Messages>
-    <ThreadPrimitive.ViewportFooter>
-      <MyComposer />
-    </ThreadPrimitive.ViewportFooter>
-  </div>
-</ThreadPrimitive.ViewportProvider>
-```
-
-## Messages iterator
-
-`Messages` takes a children render function over `{ message }` so you can branch on role and edit state inline, including swapping in an edit composer:
-
-```tsx
-<ThreadPrimitive.Messages>
-  {({ message }) => {
-    if (message.composer.isEditing) return <MyEditComposer />;
-    if (message.role === "user") return <MyUserMessage />;
-    return <MyAssistantMessage />;
-  }}
-</ThreadPrimitive.Messages>
-```
-
-The deprecated `components` prop still works but only accepts a fixed `{ UserMessage, AssistantMessage, EditComposer, ... }` map; prefer `children` for new code, since it lets you inspect the message before choosing a component. For a thread with hundreds or thousands of messages, render by id instead of relying on the built in iterator: see [Virtualization](./messages.md#virtualization).
-
-## ScrollToBottom and Suggestions
-
-```tsx
-<ThreadPrimitive.ScrollToBottom className="rounded-full bg-background p-2 shadow-md">
-  <ArrowDownIcon />
-</ThreadPrimitive.ScrollToBottom>
-```
-
-`ScrollToBottom` renders `null` while the viewport is already pinned to the bottom, so it needs no manual visibility check.
-
-```tsx
-<ThreadPrimitive.Suggestions>
-  {({ suggestion }) => <MySuggestionButton prompt={suggestion.prompt} />}
-</ThreadPrimitive.Suggestions>
-```
-
-`Suggestions` and `SuggestionByIndex` render whatever the `suggestions` scope currently holds, static welcome prompts or runtime driven follow ups. The full configuration surface, the `SuggestionPrimitive` parts, and the suggestion adapter live in [suggestions.md](./suggestions.md).
-
-## Patterns
-
-### Welcome screen with suggestions
-
-```tsx
-<AuiIf condition={(s) => s.thread.isEmpty}>
-  <div className="flex flex-col items-center gap-4 text-center">
-    <h2>What can I help with?</h2>
-    <div className="grid grid-cols-2 gap-2">
-      <ThreadPrimitive.Suggestions>{() => <MySuggestionButton />}</ThreadPrimitive.Suggestions>
+  return (
+    <div ref={ref} className="min-h-0 flex-1 overflow-y-auto">
+      {children}
     </div>
-  </div>
-</AuiIf>
+  );
+}
+
+export function OwnScroller({ children }: { children: React.ReactNode }) {
+  return (
+    <ThreadPrimitive.ViewportProvider>
+      <Scroller>{children}</Scroller>
+    </ThreadPrimitive.ViewportProvider>
+  );
+}
 ```
 
-### Turn anchor top layout
+Turn anchoring is a feature of `ThreadPrimitive.Viewport` and does not run here. If you only need a different element, prefer `<ThreadPrimitive.Viewport asChild>`.
+
+## Reading and driving the scroll position
+
+`useThreadViewport` reads the state, `useThreadViewportStore` gives a stable handle for event handlers. Both also work outside the viewport, anywhere under `AssistantRuntimeProvider`, because the inner viewport reports to an outer one.
 
 ```tsx
-<ThreadPrimitive.Root className="flex h-full flex-col">
-  <ThreadPrimitive.Viewport turnAnchor="top" className="flex-1 overflow-y-auto">
-    <ThreadPrimitive.Messages>
-      {({ message }) => (message.role === "user" ? <UserMessage /> : <AssistantMessage />)}
-    </ThreadPrimitive.Messages>
-    <ThreadPrimitive.ViewportFooter className="sticky bottom-0">
-      <MyComposer />
-    </ThreadPrimitive.ViewportFooter>
-  </ThreadPrimitive.Viewport>
-</ThreadPrimitive.Root>
+import { useThreadViewport, useThreadViewportStore } from "@assistant-ui/react";
+
+export function NewMessagesPill() {
+  const isAtBottom = useThreadViewport((s) => s.isAtBottom);
+  const viewport = useThreadViewportStore();
+  if (isAtBottom) return null;
+
+  return (
+    <button
+      type="button"
+      onClick={() => viewport.getState().scrollToBottom({ behavior: "smooth" })}
+    >
+      Jump to latest
+    </button>
+  );
+}
 ```
 
-### Custom message components
+`ThreadPrimitive.ScrollToBottom` is this button ready made. It stays mounted and is `disabled` at the bottom, so hide it with `disabled:invisible`, and takes a `behavior` prop. Scrolling to the bottom also focuses a `ComposerPrimitive.Input` that has `autoFocus`.
+
+When content above the reader changes height during your own animation, `useScrollLock(ref, durationMs)` returns a function that holds the scroll position for that long. Call it just before you collapse the element.
+
+## Empty and loading states
+
+`s.thread.isEmpty` is `false` while history loads, so a welcome screen gated on it does not flash. Show a skeleton on `isLoading`:
 
 ```tsx
-<ThreadPrimitive.Messages>
-  {({ message }) => {
-    if (message.role === "user") {
-      return (
-        <MessagePrimitive.Root>
-          <div className="ml-auto rounded-xl bg-blue-500 p-3 text-white">
-            <MessagePrimitive.Parts />
-          </div>
-        </MessagePrimitive.Root>
-      );
-    }
-    return (
-      <MessagePrimitive.Root>
-        <div className="rounded-xl bg-gray-100 p-3">
-          <MessagePrimitive.Parts />
-        </div>
-      </MessagePrimitive.Root>
-    );
-  }}
-</ThreadPrimitive.Messages>
+import { AuiIf } from "@assistant-ui/react";
+
+export function ThreadIntro() {
+  return (
+    <>
+      <AuiIf condition={(s) => s.thread.isEmpty}>
+        <h1>What can I help with?</h1>
+      </AuiIf>
+      <AuiIf
+        condition={(s) => s.thread.isLoading && s.thread.messages.length === 0}
+      >
+        <p role="status">Loading conversation</p>
+      </AuiIf>
+    </>
+  );
+}
 ```
 
-## Common Gotchas
+## Earlier messages
 
-**`ViewportSlack` import fails**
-- `ThreadPrimitive.ViewportSlack` was removed from the public API. Top anchor registration is automatic inside `MessagePrimitive.Root` when `turnAnchor="top"`; move any `fillClampThreshold` / `fillClampOffset` customization to `topAnchorMessageClamp` on `Viewport`.
+A runtime that pages long threads sets `s.thread.hasEarlier`. `ThreadPrimitive.LoadEarlier` loads the page above, and the viewport keeps the visible messages in place when it arrives. The button is disabled when there is nothing earlier, and stays enabled while a page loads so it keeps keyboard focus.
 
-**Welcome screen and skeleton both trying to show at once**
-- Treat "no messages" and "still loading" as different states: the [Thread](https://www.assistant-ui.com/elements/thread) element shows the welcome screen only when there are no messages and either nothing is loading or the whole thread list is still loading, and reserves a history skeleton for a thread switch whose own history is still in flight.
+```tsx
+import { AuiIf, ThreadPrimitive } from "@assistant-ui/react";
 
-**`ThreadPrimitive.Empty` / `.If` render stale content**
-- Both are deprecated wrappers around a fixed set of conditions. Replace them with `AuiIf` (`s.thread.isEmpty`, `s.thread.isRunning`, `s.thread.isDisabled`), which accepts any selector over the full assistant state.
+export function LoadEarlier() {
+  return (
+    <AuiIf condition={(s) => s.thread.hasEarlier || s.thread.isLoadingEarlier}>
+      <ThreadPrimitive.LoadEarlier className="self-center text-sm">
+        <AuiIf condition={(s) => s.thread.isLoadingEarlier}>Loading</AuiIf>
+        <AuiIf condition={(s) => !s.thread.isLoadingEarlier}>
+          Load earlier messages
+        </AuiIf>
+      </ThreadPrimitive.LoadEarlier>
+    </AuiIf>
+  );
+}
+```
+
+With an external store, the adapter supplies `hasEarlier` and `onLoadEarlier` ([runtime](../../runtime/SKILL.md)).
+
+## Interrupted runs
+
+`s.thread.runState` says where the answer to the last message stands: `"in-progress"` while it is being written, `"interrupted"` when another tab or session stopped before storing anything, otherwise `undefined`. Without Assistant Cloud it only ever reflects this tab's own run; Cloud also reports runs in other tabs and sessions.
+
+`ThreadPrimitive.Resume` answers the trailing user message again without leaving an empty branch. Render it after the messages:
+
+```tsx
+import { AuiIf, ThreadPrimitive } from "@assistant-ui/react";
+
+export function InterruptedNotice() {
+  return (
+    <AuiIf
+      condition={(s) =>
+        s.thread.runState === "interrupted" &&
+        s.thread.messages.at(-1)?.role === "user"
+      }
+    >
+      <div role="alert">
+        This response was interrupted.{" "}
+        <ThreadPrimitive.Resume>Resume</ThreadPrimitive.Resume>
+      </div>
+    </AuiIf>
+  );
+}
+```
+
+`ComposerPrimitive.Resume` is a different control: it reconnects to a run whose backend kept a checkpoint. See [composer](./composer.md#resume-an-interrupted-run).
+
+## Floating chat
+
+`AssistantModalPrimitive` is a Radix popover with chat defaults. Position the anchor; the panel aligns to it.
+
+```tsx title="components/chat-widget.tsx"
+"use client";
+
+import { AssistantModalPrimitive } from "@assistant-ui/react";
+import { CustomThread } from "@/components/custom-thread";
+
+export function ChatWidget() {
+  return (
+    <AssistantModalPrimitive.Root>
+      <AssistantModalPrimitive.Anchor className="fixed right-4 bottom-4">
+        <AssistantModalPrimitive.Trigger className="rounded-full border px-4 py-2">
+          Chat
+        </AssistantModalPrimitive.Trigger>
+      </AssistantModalPrimitive.Anchor>
+      <AssistantModalPrimitive.Content
+        sideOffset={12}
+        className="bg-background h-[36rem] w-96 rounded-xl border"
+      >
+        <CustomThread />
+      </AssistantModalPrimitive.Content>
+    </AssistantModalPrimitive.Root>
+  );
+}
+```
+
+- Starting a run opens the panel. Pass `unstable_openOnRunStart={false}` to stop that.
+- Clicking outside does not close it. The prop that changes this is spelled `dissmissOnInteractOutside`.
+- Closing unmounts the thread UI but not the runtime, so the conversation and a running answer continue.

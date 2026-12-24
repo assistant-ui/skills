@@ -1,167 +1,143 @@
 ---
 name: assistant-ui
-description: "Overview and router for assistant-ui, the React library for building AI chat interfaces from composable primitives and a styled elements catalog. Use for high-level, cross-cutting, or architecture questions: choosing packages, picking a runtime, or understanding the layers (elements, primitives, the aui client with AuiConfig and AuiProvider, the runtime, adapters) and the message model. Covers `@assistant-ui/react` 0.15.x, `@assistant-ui/ai-sdk` for AI SDK v7 (`useChatRuntime`), `@assistant-ui/core`, `@assistant-ui/store`, `assistant-stream`, `assistant-cloud`, the LangGraph, LangChain, Google ADK, A2A, AG-UI, Eve, OpenCode, and Pi adapters, the `@assistant-ui/react-native` and `@assistant-ui/react-ink` bindings, and the `useAui`, `useAuiState`, and `useAuiEvent` hooks. For a specific area route to a focused sibling instead: setup, elements, primitives, runtime, tools, generative-ui, streaming, cloud, thread-list, copilots, markdown, react-mcp, observability, memory, react-native, ink, or update."
+description: "Overview and router for assistant-ui, the open source library for AI chat interfaces in React, Vue, Solid, Svelte, React Native, and the terminal. Use for a first request such as adding an AI chat to an app, for questions about how components, runtime, and backend fit together, for choosing packages or a runtime, and when no sibling skill clearly fits. For a known task go straight to the sibling: setup to install or connect a backend, elements for the styled components, tools for tool calls, cloud for saved threads, update for upgrades."
 license: MIT
 ---
 
 # assistant-ui
 
-**Always consult [assistant-ui.com/llms.txt](https://www.assistant-ui.com/llms.txt) for the latest API.**
+assistant-ui gives an app a chat interface: components draw the conversation, a runtime holds it and talks to the backend, and Assistant Cloud can store it. Your backend calls the model.
 
-React library for AI chat interfaces: unstyled primitives, a styled elements catalog, a runtime that adapts any backend, and optional cloud persistence. Current line is `@assistant-ui/react` 0.15.x on AI SDK v7 through `@assistant-ui/ai-sdk`.
+Written for the 0.16 release line. If the project has other versions installed, trust the types in its node_modules, then the docs: add .mdx to any docs URL for Markdown, or start at [llms.txt](https://www.assistant-ui.com/llms.txt).
 
-## References
+## Start here
 
-- [./references/architecture.md](./references/architecture.md) -- layers, the aui client, data flow, message model
-- [./references/packages.md](./references/packages.md) -- every published package and when to install it
+1. **Look at the project.** Vue, Solid, Svelte, React Native and Ink each have a skill of their own, listed [below](#where-to-go-next); go there now. Otherwise, does `package.json` list `@assistant-ui/react`? If yes, note its version and work with what exists. A version below 0.16 with old APIs in the code means [update](../update/SKILL.md) comes first.
+2. **No install yet:** run the guided setup. It works in an empty folder and in an existing app, and installs the styled components.
 
-## When to Use
+   ```bash
+   npx assistant-ui@latest setup
+   ```
 
-| Use Case | Reach for |
-|----------|-----------|
-| Chat UI in an afternoon | `npx assistant-ui@latest create`, then the `thread` element |
-| Full control over markup | Primitives (`ThreadPrimitive`, `ComposerPrimitive`, `MessagePrimitive`) |
-| Existing AI backend | A runtime adapter (AI SDK, LangGraph, LangChain, ADK, A2A, AG-UI, Eve, OpenCode) or `useLocalRuntime` |
-| Tools with UI | `"use generative"` toolkits, tool UI, generative UI |
-| Multi-thread apps | Thread list elements plus Assistant Cloud or your own adapter |
-| Copilots in an app | Instructions, context, visible components, interactables |
-| Mobile or terminal | `@assistant-ui/react-native`, `@assistant-ui/react-ink` |
+   Run it in the background and read its output, because it stays open for the whole install. Add `--unattended` when nobody will answer its questions. Details and the manual path are in [setup](../setup/SKILL.md).
+3. **Use the styled elements** (`Thread`, `ThreadList`, `AssistantModal`) unless the user asked for a custom design. They are source files in the project, so restyling them is normal editing. Build from primitives only for a layout the elements cannot give.
 
-## Architecture
+## The smallest complete app
 
-```
-┌──────────────────────────────────────────────────────────────┐
-│  Elements (styled, copied into components/assistant-ui/)     │
-│  Primitives (unstyled, @assistant-ui/react)                  │
-└───────────────────────────┬──────────────────────────────────┘
-                            │ read state, call actions
-┌───────────────────────────▼──────────────────────────────────┐
-│  aui client: useAui, useAuiState, useAuiEvent, AuiIf         │
-│  scopes provided by AuiConfig through AssistantRuntimeProvider│
-│  or AuiProvider (@assistant-ui/store on @assistant-ui/tap)   │
-└───────────────────────────┬──────────────────────────────────┘
-                            │
-┌───────────────────────────▼──────────────────────────────────┐
-│  Runtime: AssistantRuntime → ThreadRuntime → MessageRuntime  │
-│  (@assistant-ui/core, framework neutral)                     │
-└───────────────────────────┬──────────────────────────────────┘
-                            │
-┌───────────────────────────▼──────────────────────────────────┐
-│  Adapters and backends: AI SDK · LangGraph · LangChain · ADK │
-│  A2A · AG-UI · Eve · OpenCode · custom · Assistant Cloud     │
-└──────────────────────────────────────────────────────────────┘
-```
-
-## Pick a Runtime
-
-```
-Vercel AI SDK?
-├─ Yes → useChatRuntime from @assistant-ui/ai-sdk (recommended)
-└─ No
-   ├─ LangGraph server → useLangGraphRuntime (@assistant-ui/react-langgraph)
-   ├─ LangChain / LangGraph useStream → useStreamRuntime (@assistant-ui/react-langchain)
-   ├─ Google ADK → useAdkRuntime (@assistant-ui/react-google-adk)
-   ├─ A2A protocol → useA2ARuntime (@assistant-ui/react-a2a)
-   ├─ AG-UI protocol → useAgUiRuntime (@assistant-ui/react-ag-ui)
-   ├─ Eve agents → useEveAgentRuntime (@assistant-ui/eve)
-   ├─ OpenCode → useOpenCodeRuntime (@assistant-ui/react-opencode)
-   ├─ Claude Managed Agents → useExternalStoreRuntime + useRemoteThreadListRuntime
-   ├─ State already in Redux/Zustand/your store → useExternalStoreRuntime
-   ├─ Custom endpoint speaking Assistant Transport → useAssistantTransportRuntime
-   └─ Any other custom API → useLocalRuntime with a ChatModelAdapter
-```
-
-## Core Packages
-
-| Package | Purpose |
-|---------|---------|
-| `@assistant-ui/react` | Primitives, hooks, runtimes, provider |
-| `@assistant-ui/ai-sdk` | AI SDK v7 integration (`useChatRuntime`, `AssistantChatTransport`, `AISDKToolkit`, `frontendTools`) |
-| `@assistant-ui/core` | Framework-neutral runtime shared by React, React Native, Ink |
-| `@assistant-ui/store` | `AuiConfig`, `AuiProvider`, `useAui` state layer |
-| `@assistant-ui/react-markdown` | Markdown rendering (`MarkdownTextPrimitive`) |
-| `assistant-stream` | Streaming protocol, encoders, resumable streams |
-| `assistant-cloud` | Assistant Cloud client |
-| `assistant-ui` | The CLI (`create`, `init`, `add`, `update`, `upgrade`, `doctor`, `mcp`, `agent`) |
-
-`@assistant-ui/react-ai-sdk` re-exports `@assistant-ui/ai-sdk` for older installs; new code imports from `@assistant-ui/ai-sdk`. Styled components are not a package: `npx assistant-ui@latest add thread` copies them into `components/assistant-ui/elements/`. See [./references/packages.md](./references/packages.md) for the full inventory.
-
-## Quick Start
-
-```tsx
+```tsx title="app/page.tsx"
 "use client";
 
 import { AssistantRuntimeProvider } from "@assistant-ui/react";
 import { useChatRuntime } from "@assistant-ui/ai-sdk";
 import { Thread } from "@/components/assistant-ui/elements/thread.aui";
 
-export default function Chat() {
+export default function Page() {
   const runtime = useChatRuntime();
   return (
     <AssistantRuntimeProvider runtime={runtime}>
-      <Thread />
+      <div className="h-dvh">
+        <Thread />
+      </div>
     </AssistantRuntimeProvider>
   );
 }
 ```
 
-`useChatRuntime()` posts to `/api/chat` through `AssistantChatTransport`, which also forwards frontend tools and system instructions. Pass `new AssistantChatTransport({ api })` to change the endpoint.
+```ts title="app/api/chat/route.ts"
+import { openai } from "@ai-sdk/openai";
+import { frontendTools } from "@assistant-ui/ai-sdk";
+import {
+  convertToModelMessages,
+  createUIMessageStreamResponse,
+  streamText,
+  toUIMessageStream,
+} from "ai";
 
-## State Access
+export async function POST(req: Request) {
+  const { messages, system, tools } = await req.json();
+  const aiSDKTools = frontendTools(tools ?? {});
 
-Scope accessors on `aui` are properties; methods on a scope keep their parentheses. Selectors return one primitive or stable reference each.
+  const result = streamText({
+    model: openai("gpt-6-luna"),
+    instructions: system,
+    messages: await convertToModelMessages(messages, { tools: aiSDKTools }),
+    tools: aiSDKTools,
+    abortSignal: req.signal,
+  });
 
-```tsx
-import { useAui, useAuiState, useAuiEvent } from "@assistant-ui/react";
-
-const aui = useAui();
-aui.thread.append({ role: "user", content: [{ type: "text", text: "Hi" }] });
-aui.thread.cancelRun();
-aui.thread.composer().send();
-aui.threads.switchToNewThread();
-
-const messages = useAuiState((s) => s.thread.messages);
-const isRunning = useAuiState((s) => s.thread.isRunning);
-
-useAuiEvent("threads.selectionChanged", ({ threadId, previousThreadId }) => {});
+  return createUIMessageStreamResponse({
+    stream: toUIMessageStream({ stream: result.stream }),
+  });
+}
 ```
 
-## Providing Scopes
+`Thread` fills its parent, so the parent needs a height. `useChatRuntime()` posts to `/api/chat`. The model key stays on the server, and anyone who can call the route spends it, so authenticate the route before you deploy.
 
-Tools, suggestions, interactables, MCP managers, and other scopes are declared with `AuiConfig` and handed to the provider; `useAui()` takes no arguments.
+## Pick the runtime by backend
 
-```tsx
-import { AssistantRuntimeProvider, AuiConfig, Suggestions, Tools } from "@assistant-ui/react";
-import { useChatRuntime } from "@assistant-ui/ai-sdk";
-import toolkit from "./toolkit";
+| Backend | Runtime |
+| --- | --- |
+| Vercel AI SDK, or no backend yet | `useChatRuntime` from `@assistant-ui/ai-sdk` |
+| Mastra, Cloudflare Agents, OpenAI Agents SDK | The AI SDK runtime, with a guide for each in [setup](../setup/SKILL.md) |
+| LangGraph or LangChain | `useStreamRuntime` or `useLangGraphRuntime`; [setup](../setup/SKILL.md) says which |
+| Google ADK, A2A, AG-UI, Eve, Flue, OpenCode, Pi | The adapter package of the same name |
+| Pydantic AI and other AG-UI servers | `useAgUiRuntime` |
+| Your own API, and assistant-ui may keep the messages | `useLocalRuntime` |
+| Messages already in Redux, Zustand, or another store | `useExternalStoreRuntime` |
+| Your own server that streams agent state | `useAssistantTransportRuntime` |
 
-const runtime = useChatRuntime();
-const config = AuiConfig({
-  tools: Tools({ toolkit }),
-  suggestions: Suggestions(["What can you do?", "Summarize this page"]),
-});
+Changing the runtime later does not change the components, so start with the one that fits today.
 
-<AssistantRuntimeProvider runtime={runtime} config={config}>{children}</AssistantRuntimeProvider>;
-```
+## Rules that hold everywhere
 
-Nested scopes use `<AuiProvider extends={useAui()} config={config}>`; an isolated root uses `extends={null}`.
+- **Everything that reads chat state sits under `AssistantRuntimeProvider`.** Tools, suggestions and other scopes go in its `config` prop, built with `AuiConfig({ ... })`.
+- **Read with `useAuiState`, act through `useAui`.** The selector returns one primitive or stable reference, never a new object or array.
 
-## Related Skills
+  ```tsx
+  import { useAui, useAuiState } from "@assistant-ui/react";
 
-- [setup](../setup/SKILL.md) -- CLI, templates, runtime adapters, platforms
-- [elements](../elements/SKILL.md) -- the styled component catalog and how to install and override it
-- [primitives](../primitives/SKILL.md) -- unstyled building blocks and composer features
-- [runtime](../runtime/SKILL.md) -- runtimes, the aui client, adapters, events
-- [tools](../tools/SKILL.md) -- toolkits, tool UI, approvals, MCP, WebMCP
-- [generative-ui](../generative-ui/SKILL.md) -- the `present` tool and component vocabularies
-- [streaming](../streaming/SKILL.md) -- assistant-stream, transports, resumable streams
-- [cloud](../cloud/SKILL.md) -- Assistant Cloud persistence and auth
-- [thread-list](../thread-list/SKILL.md) -- multi-thread management
-- [copilots](../copilots/SKILL.md) -- grounding the assistant in your app
-- [markdown](../markdown/SKILL.md) -- markdown, code, math, diagrams
-- [react-mcp](../react-mcp/SKILL.md) -- user-managed MCP servers
-- [observability](../observability/SKILL.md) -- tracing and span visualization
-- [memory](../memory/SKILL.md) -- user memory across threads with supermemory
-- [react-native](../react-native/SKILL.md) -- Expo and React Native
-- [ink](../ink/SKILL.md) -- terminal chat with Ink
-- [update](../update/SKILL.md) -- upgrades and migrations
+  export function StopButton() {
+    const aui = useAui();
+    const isRunning = useAuiState((s) => s.thread.isRunning);
+    if (!isRunning) return null;
+    return <button onClick={() => aui.thread.cancelRun()}>Stop</button>;
+  }
+  ```
+
+- **Scopes are properties, methods are calls:** `aui.thread.cancelRun()`, `aui.threads.switchToNewThread()`.
+- **Never put a provider key or a Cloud API key in client code.** The browser talks to your route or to Assistant Cloud with a user token.
+- **`unstable_` means the API can change in any release.** Editors strike it through with "Experimental since". Pin the version and keep it behind one wrapper of your own; it is not on its way out.
+- **Import the AI SDK adapter from `@assistant-ui/ai-sdk`.** `@assistant-ui/react-ai-sdk` only re-exports it.
+
+## Where to go next
+
+| Task | Skill |
+| --- | --- |
+| Install, scaffold, connect a backend | [setup](../setup/SKILL.md) |
+| Add or restyle ready-made components | [elements](../elements/SKILL.md) |
+| Build a custom chat layout, composer, message, mentions, slash commands | [primitives](../primitives/SKILL.md) |
+| Read or change chat state, events, attachments, speech, voice, custom runtimes | [runtime](../runtime/SKILL.md) |
+| Let the model call functions, show tool calls, ask for approval, use MCP | [tools](../tools/SKILL.md) |
+| Let the model compose the interface, or post it to Slack and Teams | [generative-ui](../generative-ui/SKILL.md) |
+| Let the assistant see and edit the app around it | [copilots](../copilots/SKILL.md) |
+| Several conversations, a sidebar | [thread-list](../thread-list/SKILL.md) |
+| Save threads, sign users in, run reports, scores | [cloud](../cloud/SKILL.md) |
+| Markdown, code highlighting, math, diagrams | [markdown](../markdown/SKILL.md) |
+| A custom streaming backend, resuming a reply after a reload, Python | [streaming](../streaming/SKILL.md) |
+| Users connect their own MCP servers | [react-mcp](../react-mcp/SKILL.md) |
+| Trace model calls | [observability](../observability/SKILL.md) |
+| Remember the user across conversations | [memory](../memory/SKILL.md) |
+| Vue or Nuxt | [vue](../vue/SKILL.md) |
+| Solid | [solid](../solid/SKILL.md) |
+| Svelte or SvelteKit | [svelte](../svelte/SKILL.md) |
+| iOS, Android, Expo | [react-native](../react-native/SKILL.md) |
+| Terminal | [ink](../ink/SKILL.md) |
+| Move from an older version | [update](../update/SKILL.md) |
+
+The code in this table's skills is for React on the web unless the skill says otherwise. Vue, Solid, Svelte, React Native and Ink have their own packages with similar names, so open their skill before you write code for them.
+
+## References
+
+- [architecture](./references/architecture.md): what each layer owns, how a turn runs, scopes, and the message model. Read it before you design something that crosses layers.
+- [packages](./references/packages.md): every published package and when to install it.
+- [Working examples](../setup/references/examples.md): a complete app for most backends, features and platforms.

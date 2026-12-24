@@ -1,331 +1,317 @@
-# useLocalRuntime
+# LocalRuntime
 
-The lowest-friction custom runtime. Implement one `ChatModelAdapter` (a single `run` function) and the runtime handles messages, threads, branching, editing, regeneration, and cancellation for you. State lives inside the runtime; add multi-thread persistence and shared adapters through the standard [adapters](./adapters.md) and thread interfaces.
-
-Pick `useLocalRuntime` when your backend is a function-call shaped API (REST, an SDK, your own model client) and you want branching, editing, and regeneration to work without extra code. If you already keep messages in redux, zustand, or tanstack-query, use [`useExternalStoreRuntime`](./external-store.md) instead; it is lower friction for a store you already own.
+`useLocalRuntime(adapter, options)` keeps the conversation in the browser and calls your adapter once per reply. Editing, regeneration, branches and cancellation work without further code.
 
 ## Contents
 
-- [Quickstart](#quickstart)
-- [Streaming responses](#streaming-responses)
-- [Tool calling](#tool-calling)
-- [Human-in-the-loop tools](#human-in-the-loop-tools)
-- [Approval gates](#approval-gates)
-- [Resuming a run](#resuming-a-run)
-- [Queueing messages during a run](#queueing-messages-during-a-run)
-- [Adapters and multi-thread](#adapters-and-multi-thread)
-- [Best practices](#best-practices)
+- [The adapter](#the-adapter)
+- [What the runtime expects](#what-the-runtime-expects)
+- [Tools](#tools)
+- [Save the conversation](#save-the-conversation)
+- [Options](#options)
+- [Reconnect to a running reply](#reconnect-to-a-running-reply)
 - [Troubleshooting](#troubleshooting)
-- [API reference](#api-reference)
 
-## Quickstart
+## The adapter
 
-The adapter is the first positional argument, not a nested `model` option.
+This adapter streams text and tool calls from a backend that sends one JSON object per line, supports the stop button, and continues a reply after the user answers a tool. Change `AgentEvent` and `applyEvent` to match what your backend sends.
 
-```tsx title="app/MyRuntimeProvider.tsx"
-"use client";
-
-import type { ReactNode } from "react";
-import {
-  AssistantRuntimeProvider,
-  useLocalRuntime,
-  type ChatModelAdapter,
+```ts title="lib/agent-adapter.ts"
+import type {
+  ChatModelAdapter,
+  ThreadAssistantMessagePart,
+  ToolCallMessagePart,
 } from "@assistant-ui/react";
+import { toGenericMessages } from "assistant-stream";
 
-const MyModelAdapter: ChatModelAdapter = {
-  async run({ messages, abortSignal }) {
-    const result = await fetch("/api/chat", {
+// What the backend streams, one JSON object per line.
+type AgentEvent =
+  | { type: "text"; delta: string }
+  | {
+      type: "tool-call";
+      id: string;
+      name: string;
+      args: ToolCallMessagePart["args"];
+      needsApproval?: boolean;
+    }
+  | { type: "tool-result"; id: string; result: unknown; isError?: boolean };
+
+async function* readEvents(body: ReadableStream<Uint8Array<ArrayBuffer>>) {
+  const reader = body.pipeThrough(new TextDecoderStream()).getReader();
+  let buffer = "";
+  for (;;) {
+    const { done, value } = await reader.read();
+    const lines = (buffer + (value ?? "")).split("\n");
+    buffer = done ? "" : lines.pop()!;
+    for (const line of lines)
+      if (line.trim()) yield JSON.parse(line) as AgentEvent;
+    if (done) return;
+  }
+}
+
+const applyEvent = (
+  parts: readonly ThreadAssistantMessagePart[],
+  earlier: readonly ThreadAssistantMessagePart[],
+  event: AgentEvent,
+): ThreadAssistantMessagePart[] => {
+  if (event.type === "text") {
+    const last = parts.at(-1);
+    return last?.type === "text"
+      ? [...parts.slice(0, -1), { ...last, text: last.text + event.delta }]
+      : [...parts, { type: "text", text: event.delta }];
+  }
+  if (event.type === "tool-call")
+    return [
+      ...parts,
+      {
+        type: "tool-call",
+        toolCallId: event.id,
+        toolName: event.name,
+        args: event.args,
+        argsText: JSON.stringify(event.args),
+        ...(event.needsApproval && { approval: { id: event.id } }),
+      },
+    ];
+
+  const isCall = (part: ThreadAssistantMessagePart) =>
+    part.type === "tool-call" && part.toolCallId === event.id;
+  const call = [...parts, ...earlier].find(isCall);
+  if (call?.type !== "tool-call") return [...parts];
+  const settled = { ...call, result: event.result, isError: event.isError };
+  return parts.some(isCall)
+    ? parts.map((part) => (isCall(part) ? settled : part))
+    : [...parts, settled];
+};
+
+export const agentAdapter: ChatModelAdapter = {
+  async *run({ messages, abortSignal, context, unstable_getMessage }) {
+    // Empty on the first call; holds the earlier parts and the user's answers
+    // when the runtime calls again after a pause.
+    const reply = unstable_getMessage();
+    const response = await fetch("/api/agent", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ messages }),
+      body: JSON.stringify({
+        system: context.system,
+        messages: toGenericMessages([...messages, reply]),
+      }),
       signal: abortSignal,
     });
-    const data = await result.json();
-    return { content: [{ type: "text", text: data.text }] };
-  },
-};
+    if (!response.ok || !response.body)
+      throw new Error(`The agent returned ${response.status}`);
 
-export function MyRuntimeProvider({ children }: Readonly<{ children: ReactNode }>) {
-  const runtime = useLocalRuntime(MyModelAdapter);
-  return (
-    <AssistantRuntimeProvider runtime={runtime}>{children}</AssistantRuntimeProvider>
-  );
-}
-```
-
-Render `Thread` from `@/components/assistant-ui/elements/thread.aui` anywhere beneath the provider.
-
-## Streaming responses
-
-Declare `run` as an `async *` generator and yield the full cumulative content on each iteration. Each yield replaces the previous content; yielding a delta instead of the running total makes the UI flicker.
-
-```tsx
-const MyModelAdapter: ChatModelAdapter = {
-  async *run({ messages, abortSignal }) {
-    const stream = await openai.chat.completions.create({
-      model: "gpt-5.6-luna",
-      messages: convertToOpenAIMessages(messages),
-      stream: true,
-      signal: abortSignal,
-    });
-
-    let text = "";
-    for await (const part of stream) {
-      text += part.choices[0]?.delta?.content || "";
-      yield { content: [{ type: "text", text }] };
+    const earlier = reply.role === "assistant" ? reply.content : [];
+    let parts: ThreadAssistantMessagePart[] = [];
+    for await (const event of readEvents(response.body)) {
+      parts = applyEvent(parts, earlier, event);
+      yield { content: parts };
     }
+
+    // An unanswered call pauses the run until the user answers it.
+    if (parts.some((p) => p.type === "tool-call" && p.result === undefined))
+      yield { status: { type: "requires-action", reason: "tool-calls" } };
   },
 };
 ```
 
-### Only the last part streams
+Install `assistant-stream` for `toGenericMessages`, which turns the conversation into plain `system`, `user`, `assistant` and `tool` messages. For the first question the backend receives:
 
-A text or reasoning part reports `status.type === "running"` only while it is the last part of the message; every earlier part reads as complete. That makes an empty trailing part destructive: yielding `[reasoning, text("")]` to reserve the text slot marks the reasoning part complete the instant the empty text part appears, even though reasoning is still streaming. Add a part only once it has content:
-
-```tsx
-let reasoning = "";
-let text = "";
-
-for await (const chunk of stream) {
-  const delta = chunk.choices[0]?.delta;
-  text += delta?.content ?? "";
-  reasoning += (delta as { reasoning?: string })?.reasoning ?? "";
-
-  yield {
-    content: [
-      ...(reasoning ? [{ type: "reasoning" as const, text: reasoning }] : []),
-      ...(text ? [{ type: "text" as const, text }] : []),
-    ],
-  };
+```json
+{
+  "messages": [
+    { "role": "user", "content": [{ "type": "text", "text": "Where is order 7?" }] }
+  ]
 }
 ```
 
-Guard every text or reasoning part this way, not only the final one; whichever part ends up last is the only one that can report `running`.
+and answers with lines such as:
 
-### Streaming with tool calls
+```text
+{"type":"tool-call","id":"call_1","name":"find_order","args":{"id":7}}
+{"type":"tool-result","id":"call_1","result":{"status":"shipped"}}
+{"type":"text","delta":"It shipped "}
+{"type":"text","delta":"this morning."}
+```
 
-Accumulate tool calls in a `Map` declared outside the streaming loop so they persist across chunks. Rebuilding `content` from only the current chunk drops earlier tool calls the moment a later chunk carries text only.
+If the model fails halfway, the backend must fail the response instead of closing it normally, or the reader takes a cut-off answer for a complete one.
 
-```tsx
-async *run({ messages, abortSignal, context }) {
-  const stream = await openai.chat.completions.create({
-    model: "gpt-5.6-luna",
-    messages: convertToOpenAIMessages(messages),
-    tools: context.tools,
-    stream: true,
-    signal: abortSignal,
+If your backend already speaks the AI SDK UI message stream or the assistant-ui data stream, do not write this adapter. `useDataStreamRuntime` from `@assistant-ui/react-data-stream` is a `LocalRuntime` that decodes both, see [data stream](../../streaming/references/data-stream.md).
+
+## What the runtime expects
+
+- **Each yield replaces the content of this call.** Yield everything received so far, not the new chunk.
+- **Order the parts as they arrived, and add a part only when it has content.** A text or reasoning part counts as streaming only while it is the last part, so an empty text part reserved at the end makes the reasoning before it look finished.
+- **Pass `abortSignal` on.** Stopping aborts it, and the runtime marks the reply `incomplete` with reason `cancelled`, keeping what was received. Do not catch the `AbortError`.
+- **Throw on failure.** The reply becomes `incomplete` with reason `error`, the message of your error is shown, and the user can try again.
+- **Leave `status` out for a finished reply.** Set it only to pause for a tool.
+- `messages` ends with the message being answered. The reply in progress comes from `unstable_getMessage()`.
+- `context` holds what the app registered: `context.system`, `context.tools` and `context.config`. `runConfig.custom` holds per-run settings. `unstable_threadId` is the backend id of the thread when a thread list provides one.
+- Extra data for the UI goes in `metadata: { custom: { ... } }` of a yield and arrives as `s.message.metadata.custom`.
+
+## Tools
+
+`LocalRuntime` never executes a tool, not even a toolkit entry with an `execute`. It passes the registered tools to the adapter in `context.tools` and renders tool calls with their toolkit `render`. Who produces the result decides what the adapter does:
+
+| The result comes from | The adapter |
+| --- | --- |
+| Your backend | Yields the call, then the same call with `result`. The reply keeps running. |
+| The user, through a tool UI that calls `addResult` | Yields the call without a result and ends with `requires-action`. |
+| Your backend, after the user approves | Yields the call with `approval: { id }`, without a result, and ends with `requires-action`. |
+| A browser `execute` in a toolkit | Would have to call it itself. Use `useDataStreamRuntime` or the AI SDK runtime instead, which run it for you. |
+
+`{ status: { type: "requires-action", reason: "tool-calls" } }` pauses the reply. Once every open call has a result or a decision, the runtime calls `run` again with the same `messages`, and what you yield is added to the same reply. `unstable_getMessage()` then holds the earlier parts:
+
+- An answered call has its `result`.
+- A denied one has `result: { error }` and `isError: true`.
+- An approved one has `approval.approved: true` and still no result. The adapter above sends it as the last tool call without an answer. The backend performs the action and reports a `tool-result` with the same id, which fills in the existing call.
+
+The approval comes from the browser. Check on the server that this user may perform the action.
+
+Sending another message instead of answering ends the pause. The open approval is recorded as cancelled, and `toGenericMessages` reports the call as not completed.
+
+To advertise the app's tools to your backend, send `toToolsJSONSchema(context.tools)` from `assistant-stream`. Toolkits and tool UI are covered in [tools](../../tools/SKILL.md).
+
+## Save the conversation
+
+A history adapter loads the messages when the thread opens and stores each one when it is complete. `append` and `update` can share one upsert.
+
+```ts title="lib/history-adapter.ts"
+import type {
+  ExportedMessageRepositoryItem,
+  ThreadHistoryAdapter,
+} from "@assistant-ui/react";
+
+const request = async (url: string, method = "GET", body?: unknown) => {
+  const response = await fetch(url, {
+    method,
+    headers: { "Content-Type": "application/json" },
+    ...(body !== undefined && { body: JSON.stringify(body) }),
   });
+  if (!response.ok) throw new Error(`${method} ${url}: ${response.status}`);
+  return response;
+};
 
-  let text = "";
-  const toolCallsMap = new Map();
+export const createHistoryAdapter = (
+  conversationId: string,
+): ThreadHistoryAdapter => {
+  const url = `/api/conversations/${encodeURIComponent(conversationId)}/messages`;
+  const save = async (item: ExportedMessageRepositoryItem) => {
+    await request(`${url}/${item.message.id}`, "PUT", item);
+  };
 
-  for await (const chunk of stream) {
-    text += chunk.choices[0]?.delta?.content ?? "";
-    for (const toolCall of chunk.choices[0]?.delta?.tool_calls ?? []) {
-      toolCallsMap.set(toolCall.id, {
-        type: "tool-call",
-        toolName: toolCall.function?.name,
-        toolCallId: toolCall.id,
-        args: JSON.parse(toolCall.function?.arguments ?? "{}"),
-      });
-    }
-    yield {
-      content: [
-        ...(text ? [{ type: "text" as const, text }] : []),
-        ...Array.from(toolCallsMap.values()),
-      ],
-    };
-  }
-}
-```
-
-## Tool calling
-
-`LocalRuntime` supports OpenAI-compatible function calling. Register a `"use generative"` toolkit through the provider's `config` so the runtime exposes it to your adapter via `context.tools`; see the [tools](../../tools/SKILL.md) skill for toolkit authoring, kinds, and rendering.
-
-```tsx
-import { AuiConfig, Tools } from "@assistant-ui/react";
-import toolkit from "./toolkit";
-
-const runtime = useLocalRuntime(MyModelAdapter);
-const config = AuiConfig({ tools: Tools({ toolkit }) });
-// <AssistantRuntimeProvider runtime={runtime} config={config}>
-```
-
-## Human-in-the-loop tools
-
-Tool names listed in `unstable_humanToolNames` are not executed by code; the run pauses on the tool call and the user supplies the result through the tool UI.
-
-```ts
-const runtime = useLocalRuntime(MyModelAdapter, {
-  unstable_humanToolNames: ["send_email"],
-});
-```
-
-The pause is driven entirely by the message status your adapter returns, `LocalRuntime` never sets it for you. End the run with `status: { type: "requires-action", reason: "tool-calls" }` while a listed tool call is missing its result; without that status the message is marked complete and nothing waits.
-
-The full loop:
-
-1. **The run pauses.** While a listed tool call has no result, the runtime stops invoking your adapter; the unresolved part reports `status.type === "requires-action"`.
-2. **The user responds.** The tool UI completes the call with `addResult(...)`. The stock [`ToolFallback`](https://www.assistant-ui.com/elements/tool-fallback) element does this out of the box with Allow and Deny buttons in the requires-action state.
-3. **The run resumes.** Once every listed tool call has a result, the runtime invokes your adapter again with the same `messages` array as before (it ends at the user message). Read the recorded results from `unstable_getMessage().content` and return the follow-up response; content returned is appended to the same assistant message.
-
-```tsx
-async run({ messages, abortSignal, unstable_getMessage }) {
-  const toolResults = unstable_getMessage().content.flatMap((part) =>
-    part.type === "tool-call" && part.result !== undefined
-      ? [{ toolCallId: part.toolCallId, result: part.result }]
-      : [],
-  );
-  const result = await fetch("/api/chat", {
-    method: "POST",
-    body: JSON.stringify({ messages, toolResults }),
-    signal: abortSignal,
-  }).then((r) => r.json());
-
-  if (result.toolCall) {
-    return {
-      content: [{ type: "tool-call", toolCallId: result.toolCall.id, toolName: result.toolCall.name, args: result.toolCall.args, argsText: JSON.stringify(result.toolCall.args) }],
-      status: { type: "requires-action", reason: "tool-calls" },
-    };
-  }
-  return { content: [{ type: "text", text: result.text }] };
-}
-```
-
-`unstable_humanToolNames` is unstable; see [runtime-concepts.md](./runtime-concepts.md).
-
-## Approval gates
-
-The server-side approval gate (documented in the [tools](../../tools/SKILL.md) skill) is also supported on `LocalRuntime`, for actions your backend executes after the user authorizes them. Where a human tool asks the user to supply the result, an approval gate asks the user to allow or block an action the adapter performs. Emit `approval: { id }` on the tool-call part and end the run with the same `requires-action` status:
-
-```tsx
-return {
-  content: [{
-    type: "tool-call",
-    toolCallId: data.toolCall.id,
-    toolName: data.toolCall.name,
-    args: data.toolCall.args,
-    argsText: JSON.stringify(data.toolCall.args),
-    approval: { id: data.toolCall.id },
-  }],
-  status: { type: "requires-action", reason: "tool-calls" },
+  return {
+    scopeId: conversationId,
+    async load() {
+      const items: ExportedMessageRepositoryItem[] = await (
+        await request(url)
+      ).json();
+      return {
+        messages: items.map((item) => ({
+          ...item,
+          message: {
+            ...item.message,
+            createdAt: new Date(item.message.createdAt),
+          },
+        })),
+      };
+    },
+    append: save,
+    update: save,
+    async delete(items) {
+      for (const { message } of items)
+        await request(`${url}/${message.id}`, "DELETE");
+    },
+  };
 };
 ```
 
-Always emit gates pending (`approval: { id }` with no `approved` field); a part that arrives already decided is treated as resolved and the adapter is invoked again immediately. `respondToApproval({ approved, reason? })` records the decision: Deny sets `approval.approved: false` and synthesizes an `{ error: reason, isError: true }` result so the model sees the denial; Allow sets `approval.approved: true` and leaves the result empty, performing the action is your adapter's job. A tool call carrying an approval does not additionally require a result, even when its name is also listed in `unstable_humanToolNames`.
+```tsx title="app/assistant.tsx"
+"use client";
 
-## Resuming a run
+import { AssistantRuntimeProvider, useLocalRuntime } from "@assistant-ui/react";
+import { useMemo } from "react";
+import { Thread } from "@/components/assistant-ui/elements/thread.aui";
+import { agentAdapter } from "@/lib/agent-adapter";
+import { createHistoryAdapter } from "@/lib/history-adapter";
 
-`resumeRun` reconnects to an in-progress assistant run, useful after a page refresh, network reconnect, or thread switch while the backend is still generating. Unlike `startRun`, it takes a `stream` you provide directly rather than going through the `ChatModelAdapter`.
+export function Assistant({ conversationId }: { conversationId: string }) {
+  const history = useMemo(
+    () => createHistoryAdapter(conversationId),
+    [conversationId],
+  );
+  const runtime = useLocalRuntime(agentAdapter, { adapters: { history } });
 
-```tsx
-import { useAui } from "@assistant-ui/react";
-import type { ChatModelRunResult } from "@assistant-ui/core";
-
-async function* createCustomStream(): AsyncGenerator<ChatModelRunResult> {
-  yield { content: [{ type: "text", text: "Initial response" }] };
-  await new Promise((r) => setTimeout(r, 500));
-  yield { content: [{ type: "text", text: "Initial response. And more..." }] };
+  return (
+    <AssistantRuntimeProvider runtime={runtime}>
+      <main className="h-dvh">
+        <Thread />
+      </main>
+    </AssistantRuntimeProvider>
+  );
 }
-
-const aui = useAui();
-aui.thread.resumeRun({ parentId: "message-id", stream: createCustomStream });
 ```
 
-A common pattern checks whether the backend is still running on mount, then reconnects to the last message:
+- Store the item as it is, `parentId` included; it is what brings edited and regenerated messages back as branches. Return rows in the order they were written. The branch of the last row opens, unless `load` also returns a `headId`.
+- Turn `createdAt` back into a `Date`, as `load` does above.
+- `update` lets the runtime store a reply that waits for an approval, so the question survives a reload. Without it, a paused reply is saved only once it ends.
+- `delete` turns on message deletion.
+- `scopeId` names what this history belongs to. When it changes, the runtime clears the messages and the draft and loads the new one. Recreating the adapter with the same `scopeId` does nothing.
+- A failed write is logged and raises the `thread.historyWriteError` event. The message stays on screen, so tell the user it was not saved.
 
-```tsx
-useEffect(() => {
-  (async () => {
-    const status = await fetch(`/api/status/${threadId}`).then((r) => r.json());
-    if (status.isRunning) {
-      const parentId = aui.thread.getState().messages.at(-1)?.id ?? null;
-      aui.thread.resumeRun({ parentId });
-    }
-  })();
-}, [aui, threadId]);
+For a list of conversations, do not key this by hand. Use a thread list, which gives every thread its own history: [thread-list](../../thread-list/SKILL.md).
+
+## Options
+
+| Option | Meaning |
+| --- | --- |
+| `adapters` | `history`, `attachments`, `speech`, `dictation`, `voice`, `feedback`, `suggestion`. See [adapters](./adapters.md). |
+| `initialMessages` | Messages the thread opens with, as `ThreadMessageLike[]`. A history that is not empty replaces them. Give them a fixed `createdAt` when the page is prerendered. |
+| `cloud` | An `AssistantCloud` instance, for a saved thread list. See [cloud](../../cloud/SKILL.md). |
+| `maxSteps` | Default 2. Limits how often one reply may call the adapter, but counts only the entries your adapter reports in `metadata.steps`. An adapter that reports none is not limited. |
+| `unstable_enableMessageQueue` | Lets the user send during a run. The message waits in `s.composer.queue` and is sent when the run ends. Stopping the run clears the queue. |
+| `unstable_humanToolNames` | Only the listed tools hold a pause; an open call to any other tool does not. Leave it out to have every open call hold it. |
+
+## Reconnect to a running reply
+
+If the backend keeps generating while the page reloads, hand the runtime a generator that reads the job. It yields the same shape as `run`.
+
+```tsx title="components/reconnect.tsx"
+import {
+  useAui,
+  useAuiState,
+  type ChatModelRunResult,
+} from "@assistant-ui/react";
+import { useEffect, useRef } from "react";
+
+export function Reconnect({
+  readJob,
+}: {
+  readJob: () => AsyncGenerator<ChatModelRunResult, void>;
+}) {
+  const aui = useAui();
+  const isLoading = useAuiState((s) => s.thread.isLoading);
+  const started = useRef(false);
+
+  useEffect(() => {
+    if (isLoading || started.current) return;
+    started.current = true;
+    const parentId = aui.thread.getState().messages.at(-1)?.id ?? null;
+    aui.thread.resumeRun({ parentId, stream: readJob });
+  }, [aui, isLoading, readJob]);
+
+  return null;
+}
 ```
 
-## Queueing messages during a run
-
-Set `unstable_enableMessageQueue: true` to keep the composer usable while a run is in progress. A message sent during a run steers by default, landing in the steer lane ahead of previously queued items; `send({ steer: false })` queues a follow-up behind them instead. Pending items live in `composer.queue` and drain once the run settles; render them with `ComposerPrimitive.Queue` and `QueueItemPrimitive`.
-
-```tsx
-const runtime = useLocalRuntime(MyModelAdapter, {
-  unstable_enableMessageQueue: true,
-});
-```
-
-## Adapters and multi-thread
-
-Attachments, speech, dictation, feedback, and history are wired through the standard adapter contracts; see [adapters.md](./adapters.md).
-
-```tsx
-const runtime = useLocalRuntime(MyModelAdapter, {
-  adapters: { attachments, speech, feedback, history, suggestion },
-});
-```
-
-Multi-thread comes from `AssistantCloud` or a custom `RemoteThreadListAdapter`, passed the same way regardless of which you choose:
-
-```tsx
-const runtime = useLocalRuntime(MyModelAdapter, { cloud });
-```
-
-See the [thread-list](../../thread-list/SKILL.md) skill for the `RemoteThreadListAdapter` contract.
-
-## Best practices
-
-1. Always pass `abortSignal` to `fetch` and SDK calls so cancel works.
-2. Swallow `AbortError` (the user cancelling); rethrow other errors to surface them in the UI.
-3. Yield cumulative state on every iteration, never a delta.
-4. Accumulate tool calls in a `Map` declared outside the streaming loop.
+Render it only when the backend reports a running job. `stream` is required here. A history adapter can do the same without a component: return `unstable_resume: true` from `load` and implement `resume`.
 
 ## Troubleshooting
 
-**Messages not appearing.** The adapter must return `{ content: [{ type: "text", text: "..." }] }`; check the shape at the return site.
-
-**Streaming not working.** Use `async *run` with the asterisk; a plain `async run` cannot yield.
-
-**Tool UI flickers and disappears.** State is being reset between chunks; accumulate tool calls in a `Map` declared outside the `for await` loop, not rebuilt from each chunk.
-
-## API reference
-
-### `ChatModelAdapter`
-
-```ts
-interface ChatModelAdapter {
-  run(options: ChatModelRunOptions): Promise<ChatModelRunResult> | AsyncGenerator<ChatModelRunResult>;
-}
-```
-
-### `ChatModelRunOptions`
-
-| Field | Type | Notes |
-|-------|------|-------|
-| `messages` | `readonly ThreadMessage[]` | Required. Conversation history to send. |
-| `runConfig` | `RunConfig` | Required. `{ readonly custom?: Record<string, unknown> }`. |
-| `abortSignal` | `AbortSignal` | Required. Cancel the request when the user interrupts. |
-| `context` | `ModelContext` | Required. Tools and configuration from the registered toolkit. |
-| `unstable_assistantMessageId` | `string \| undefined` | Id of the assistant message being generated. |
-| `unstable_threadId` | `string \| undefined` | Current thread id, useful for your backend. |
-| `unstable_parentId` | `string \| null \| undefined` | Parent message id; `null` for the first message. |
-| `unstable_getMessage` | `() => ThreadMessage` | The current assistant message being generated. |
-
-### `LocalRuntimeOptions`
-
-| Field | Type | Notes |
-|-------|------|-------|
-| `initialMessages` | `readonly ThreadMessageLike[]` | Pre-populate the thread. |
-| `maxSteps` | `number` | Default 2. Maximum sequential tool calls before requiring user input. |
-| `cloud` | `AssistantCloud` | Enables managed multi-thread persistence. |
-| `adapters` | `LocalRuntimeAdapters` | See [adapters.md](./adapters.md). |
-| `unstable_humanToolNames` | `string[]` | Tool names that pause the run for `addResult`; unstable. |
-| `unstable_enableMessageQueue` | `boolean` | Keeps the composer usable mid-run; see above. |
-
-## Related
-
-- [external-store.md](./external-store.md) -- the runtime to reach for when you already own the message store
-- [adapters.md](./adapters.md) -- attachments, speech, dictation, feedback, suggestions, history
-- [../../thread-list/SKILL.md](../../thread-list/SKILL.md) -- cloud, custom database, and ExternalStore multi-thread
+| Symptom | Cause and fix |
+| --- | --- |
+| Text jumps and earlier text disappears | The adapter yields chunks. Yield the accumulated text. |
+| Tool calls vanish when the next text arrives | `content` is rebuilt from the latest event. Keep all parts, as above. |
+| The adapter is called over and over | It returns `requires-action` although every call has a result. Return it only while a call is open. |
+| The reply stops after the tool call and nothing runs | The tool has a browser `execute`, which `LocalRuntime` does not call. |
+| Stop does nothing until the reply ends | `abortSignal` is not passed to `fetch` or the SDK call. |
+| Dates break after a reload | `load` returns `createdAt` as a string. Convert it to a `Date`. |

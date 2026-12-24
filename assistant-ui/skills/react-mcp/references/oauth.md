@@ -1,106 +1,95 @@
-# MCP OAuth and authentication
+# Sign-in for MCP servers
 
-Each connector or custom server declares one `MCPAuthConfig`. OAuth state is persisted through the manager storage and completed from a single browser callback route.
+How a server's `auth` works, what happens during OAuth, and how to read a failure. The callback page itself is in [SKILL.md](../SKILL.md).
 
-## Contents
+## Auth types
 
-- [Authentication shapes](#authentication-shapes)
-- [OAuth flow and CIMD](#oauth-flow-and-cimd)
-- [Callback route and hook](#callback-route-and-hook)
-- [Connection lifecycle](#connection-lifecycle)
+| `auth` | Use |
+| --- | --- |
+| `{ type: "none" }` | Open servers. They connect as soon as the manager mounts |
+| `{ type: "bearer", token }` | A token the user types into the add form, sent as `Authorization: Bearer` |
+| `{ type: "oauth", scopes, clientId, clientSecret }` | Everything after `type` is optional. Without `clientId` the client registers itself with the authorization server |
 
-## Authentication shapes
+- Never put your own token into a connector's `bearer` auth. The array is part of the client bundle.
+- A bearer token from the add form is saved inside the custom server record, so treat the output of `saveCustomServers` as a secret.
+- The `authorizationEndpoint`, `tokenEndpoint` and `registrationEndpoint` fields in the type have no effect. The MCP server must publish its OAuth metadata, and the client discovers the endpoints from there.
 
-The supported auth union has exactly three variants.
+## What happens
 
-```ts
-const noAuth = { type: "none" };
+1. `connect()` gets a 401, discovers the authorization server, and registers a client or uses your `clientId`. PKCE is always used.
+2. The server's state becomes `authRequired`, and `authorizationUrl` is set.
+3. The user follows `McpServerPrimitive.OAuthLink` and signs in.
+4. The provider redirects to `oauthRedirectUri`. The server id is inside the OAuth `state`, so one callback page serves every server.
+5. `McpOAuthCallback` checks `state`, exchanges the code, stores the tokens and connects. `onComplete(serverId)` runs.
 
-const bearerAuth = {
-  type: "bearer",
-  token: "token",
-};
+Later visits connect without a sign-in, and expired tokens are refreshed when the server answers 401.
 
-const oauthAuth = {
-  type: "oauth",
-  scopes: ["read"],
-  authorizationEndpoint: "https://auth.example.com/authorize",
-  tokenEndpoint: "https://auth.example.com/token",
-  registrationEndpoint: "https://auth.example.com/register",
-  clientId: "client-id",
-  clientSecret: "client-secret",
-};
+Discovery, registration and the token exchange are `fetch` calls from the page. The authorization server must allow your origin through CORS, not only the MCP server.
+
+## The callback page
+
+- It must be served at `oauthRedirectUri`, by default `/mcp/callback`, and render the same manager with the same connectors and storage.
+- Render it once and do not navigate away before `onComplete`. The code works a single time.
+
+For your own markup, pass a render function as `children`, or call `useMcpOAuthCallback({ onComplete, onError })`. Both give `{ status, serverId, error }`, where `status` is `idle`, `running`, `done` or `error`.
+
+`OAuthLink` opens a new tab. The sign-in then finishes in that tab, and the first one keeps showing `authRequired` until it is reloaded. Pressing connect there starts a second sign-in instead. To stay in one tab, pass a target, and in the copied dialog set it on the link in the copied file:
+
+```tsx title="components/authorize-link.tsx"
+import { McpServerPrimitive } from "@assistant-ui/react-mcp";
+
+export const AuthorizeLink = () => (
+  <McpServerPrimitive.OAuthLink target="_self">
+    Sign in
+  </McpServerPrimitive.OAuthLink>
+);
 ```
 
-`none` sends no auth header. `bearer` accepts an optional token and sends it as a bearer authorization header when present. OAuth accepts optional `scopes`, endpoint overrides, `clientId`, and `clientSecret`. Omit endpoint overrides to use authorization server metadata discovery. The add form can create `none`, bearer, and OAuth records, but its OAuth form only supplies scopes. Configure static client metadata on an application connector when required.
+## A pre-registered client
 
-## OAuth flow and CIMD
+Some authorization servers do not let clients register themselves. Register your app there once, with your callback address as the redirect URI, and pass its id:
 
-For OAuth, the client performs discovery, PKCE, token exchange, and refresh through the MCP SDK. It persists pending state and tokens with the manager storage, exposes a server `authorizationUrl`, and embeds the server id in OAuth `state` so one callback route can resolve any connected server.
+```ts title="app/connectors.ts"
+import { defineConnector } from "@assistant-ui/react-mcp";
 
-The 2026-07-28 MCP specification deprecates RFC 7591 dynamic client registration in favor of Client ID Metadata Documents (CIMD). Dynamic registration remains available for authorization servers that support it. If an authorization server is CIMD only and has no `registration_endpoint`, configure a static `clientId`; include `clientSecret` only when the registered client requires it. A static `clientId` bypasses dynamic registration.
-
-Set the redirect URI on the manager whenever it differs from the default `${window.location.origin}/mcp/callback`.
-
-```ts
-import { McpManagerResource } from "@assistant-ui/react-mcp";
-
-const mcp = McpManagerResource({
-  connectors,
-  oauthRedirectUri: `${window.location.origin}/auth/mcp`,
-});
+export const connectors = [
+  defineConnector({
+    id: "crm",
+    name: "CRM",
+    url: "https://crm.example.com/mcp",
+    auth: {
+      type: "oauth",
+      scopes: ["contacts.read"],
+      clientId: process.env.NEXT_PUBLIC_CRM_CLIENT_ID!,
+    },
+  }),
+];
 ```
 
-## Callback route and hook
+Register it as a public client, which has no secret. A `clientSecret` would be readable by every visitor. Users who add servers by hand cannot enter a client id in the add form, so such a server has to be a connector.
 
-Render `McpOAuthCallback` at the configured redirect URI under the same provider tree as `McpManagerResource`. It reads the full current URL by default, validates the state, resolves the server, calls `completeAuth`, and then calls `onComplete(serverId)` or `onError(error)`.
+## Connection states
 
-```tsx
-"use client";
+| State | Meaning | Offer |
+| --- | --- | --- |
+| `disconnected` | Not connected | Connect |
+| `connecting` | Connecting or listing tools | Disconnect |
+| `authRequired` | Waiting for the user to sign in | the OAuth link |
+| `authPending` | Finishing the sign-in | Disconnect |
+| `connected` | Tools are registered | Disconnect |
+| `error` | See `lastError.message` | Connect |
 
-import { McpOAuthCallback } from "@assistant-ui/react-mcp";
-import { useRouter } from "next/navigation";
-import { Providers } from "../../providers";
+The `McpServerPrimitive` buttons already appear only in the states where they work.
 
-export default function Callback() {
-  const router = useRouter();
+## Errors
 
-  return (
-    <Providers>
-      <McpOAuthCallback onComplete={() => router.replace("/mcp")} />
-    </Providers>
-  );
-}
-```
-
-Use `useMcpOAuthCallback` to build a custom callback screen. Its result is `{ status, serverId, error }`, where `status` is `idle`, `running`, `done`, or `error`.
-
-```tsx
-import { useMcpOAuthCallback } from "@assistant-ui/react-mcp";
-
-export function CallbackStatus() {
-  const { status, serverId, error } = useMcpOAuthCallback({
-    onComplete: (id) => console.log(id),
-    onError: (reason) => console.error(reason),
-  });
-
-  return <p>{error ? error.message : `${status}: ${serverId ?? ""}`}</p>;
-}
-```
-
-The hook accepts an optional full callback `url`; otherwise it uses `window.location.href`. The OAuth code is single use, so render one callback handler for a URL and let it finish before navigating away.
-
-## Connection lifecycle
-
-Use `McpServerPrimitive` for state matched actions or call the server methods in an event handler. `ConnectButton` begins a normal connection. If the server needs OAuth it reaches `authRequired`, produces an authorization URL, and `OAuthLink` opens it. A completed callback resumes connection and tool listing.
-
-| State | Meaning |
-|---|---|
-| `disconnected` | No active connection. |
-| `authRequired` | OAuth is needed before connection can continue. |
-| `authPending` | Authorization is in progress. |
-| `connecting` | The client is opening the transport or listing tools. |
-| `connected` | Tools and resource methods are ready. |
-| `error` | The latest connection attempt failed. Read `s.mcpServer.lastError`. |
-
-`connectionTimeout` applies to transport connection and tool listing. A custom server or connector setting wins over the manager setting. Call `disconnect()` to close a live or pending connection. `remove()` and `aui.mcp.removeServer(id)` only remove custom servers and clear their auth state.
+| Message contains | Cause and fix |
+| --- | --- |
+| `must use HTTPS or loopback HTTP` | A `bearer` or `oauth` server on plain `http://`. Use HTTPS |
+| `has saved authentication for a different URL` | The server's `url` changed, or the storage dropped `serverUrl`. The user signs in again |
+| `timed out while connecting` or `while listing tools` | `connectionTimeout` passed |
+| `key "…" not found` in the callback | The connector is not in this page's manager, or this browser has not stored the custom server |
+| `no pending OAuth authorization request` | The stored request is gone: cleared storage, another browser, or an old link. Start again |
+| `OAuth state does not match` | A newer sign-in replaced this one. Start again |
+| `authorization was interrupted before completion` | The server was reconnected or removed during the sign-in |
+| `failed to load saved authentication` | Your `loadAuthState` threw |

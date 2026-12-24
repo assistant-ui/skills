@@ -1,60 +1,60 @@
-# Breaking changes quick reference
+# Old name or error to replacement
 
-Use this table to route an error to the full guide. Apply all rows newer than the installed version.
+A lookup for upgrades. Find the name or message, then follow the link when the replacement needs more than a rename. Rows apply when the installed version is older than the version in the last column.
 
-| Version or symptom | Check | Destination |
+## Error messages and symptoms
+
+| Symptom | Cause | Fix |
 | --- | --- | --- |
-| Before 0.8.x | Historical UI package split is excluded from the current upgrade bundle | Install or move copied components through Elements |
-| Before 0.9.x | Edge package split | Run v0-9/edge-package-split |
-| Before 0.11.x | ContentPart names or MessagePrimitive.Content | [assistant-ui.md](./assistant-ui.md#011-contentpart-to-messagepart) |
-| Before 0.12.x | useAssistantApi, context hooks, or kebab-case events | [assistant-ui.md](./assistant-ui.md#012-unified-state-api) |
-| Before 0.14.x | Removed aliases, runtime members, or primitive components props | [assistant-ui.md](./assistant-ui.md#014-removals-and-primitive-children) |
-| Before 0.15.x | aui.thread(), legacy hooks, tools map, mcp-app, or old provider props | [assistant-ui.md](./assistant-ui.md#015-scope-properties-and-removals) |
-| AI SDK v4 or v5 | Data stream runtime, Message, parameters, or toDataStreamResponse | [ai-sdk.md](./ai-sdk.md#v4-and-v5-to-v6) |
-| AI SDK v6 | @assistant-ui/react-ai-sdk, result.toUIMessageStreamResponse(), or needsApproval | [ai-sdk.md](./ai-sdk.md#v6-to-v7) |
-| Legacy tool registration | makeAssistantTool, useAssistantTool, makeAssistantToolUI, or useAssistantToolUI | [assistant-ui.md](./assistant-ui.md#tools-to-toolkits) |
-| LangGraph v0.7 | useCloudThreadListRuntime, onSwitchToThread, or manual thread initialization | [assistant-ui.md](./assistant-ui.md#react-langgraph-v07) |
-| React 18 | A copied shadcn Button does not forward its ref | Wrap Button with React.forwardRef |
-| 0.11 types | TextContentPart, ToolCallContentPart, ContentPartStatus, or related names | Replace ContentPart with MessagePart throughout |
-| 0.11 hooks | useContentPart, useContentPartRuntime, or useTextContentPart | Use the corresponding useMessagePart API |
-| 0.11 providers | ContentPartRuntimeProvider or ContentPartContext | Use the corresponding MessagePart provider or context |
-| 0.11 primitives | ContentPartPrimitive | Use MessagePartPrimitive |
-| 0.11 message rendering | MessagePrimitive.Content | Use MessagePrimitive.Parts |
-| 0.12 state aliases | useAssistantApi or useAssistantState | Use useAui or useAuiState |
-| 0.12 event alias | useAssistantEvent | Use useAuiEvent |
-| 0.12 conditional alias | AssistantIf | Use AuiIf |
-| 0.12 state scope | useThread, useMessage, useComposer, or useAttachment | Select the matching scope through useAuiState |
-| 0.12 action scope | useThreadRuntime, useMessageRuntime, or useComposerRuntime | Start with useAui, then apply the 0.15 property form |
-| 0.12 event name | thread.run-start, thread.run-end, or composer.attachment-add | Use the camelCase event names |
-| 0.14 local runtime | useLocalThreadRuntime | Use useLocalRuntime |
-| 0.14 remote thread list | unstable_useRemoteThreadListRuntime | Use useRemoteThreadListRuntime |
-| 0.14 thread list adapter | unstable_RemoteThreadListAdapter or unstable_InMemoryThreadListAdapter | Use the stable adapter names |
-| 0.14 assistant runtime | runtime.threadList or runtime.switchToThread | Use runtime.threads |
-| 0.14 thread runtime | startRun(parentId), unstable_resumeRun, or getModelConfig | Use the object, stable, or model-context form |
-| 0.14 feedback state | s.message.submittedFeedback | Read s.message.metadata.submittedFeedback |
-| 0.14 external store | getExternalStoreMessage | Use getExternalStoreMessages |
-| 0.14 transport helper | toAISDKTools | Use toToolsJSONSchema from assistant-stream |
-| 0.14 thread messages | ThreadPrimitive.Messages components prop | Use a children render function |
-| 0.14 message parts | MessagePrimitive.Parts components prop | Use a children render function |
-| 0.14 suggestions | ThreadPrimitive.Suggestions components prop | Use a children render function |
-| 0.14 thread list | ThreadListPrimitive.Items components prop | Use a children render function |
-| 0.14 attachments | ComposerPrimitive.Attachments components prop | Use a children render function |
-| 0.15 scope access | aui.thread(), aui.threads(), aui.message(), or aui.composer() | Read the scope property, then call its methods |
-| 0.15 optional scope | A truthiness check for aui.thread | Check aui.thread.source != null |
-| 0.15 legacy hooks | useAssistantRuntime or a context runtime hook | Use useAui or useAuiState with the final property mapping |
-| 0.15 tool UI map | s.tools.tools | Use s.tools.toolUIs |
-| 0.15 part grouping | mcp-app | Use standalone-tool-call |
-| 0.15 provider construction | useAui({ ... }) | Use useAui(), AuiConfig({...}), and config |
-| 0.15 provider prop | AuiProvider value | Use extends plus config |
-| 0.15 runtime provider | AssistantRuntimeProvider aui | Use AssistantRuntimeProvider config |
-| 0.15 thread event | threadListItem.switchedTo or threadListItem.switchedAway | Use threads.selectionChanged |
-| 0.15 primitive conditionals | ThreadPrimitive.If, MessagePrimitive.If, or ThreadPrimitive.Empty | Use AuiIf |
-| 0.15 part hooks | useMessagePartText, useMessagePartReasoning, or another specialized part hook | Select and narrow s.part with useAuiState |
-| 0.15 registry path | @/components/assistant-ui/thread or another retired path | Use @/components/assistant-ui/elements/<name>.aui |
-| 0.15 interactables | useAssistantInteractable, Interactables(), or useInteractableState | Use unstable interactables before the 2026-09-14 removal date |
-| AI SDK v7 package | @assistant-ui/react-ai-sdk in current source | Import from @assistant-ui/ai-sdk |
-| AI SDK v7 route | result.toUIMessageStreamResponse() | Use createUIMessageStreamResponse with toUIMessageStream |
-| AI SDK v7 approval | needsApproval | Configure the call-level toolApproval option |
-| AI SDK agent loop | maxSteps | Use stopWhen: stepCountIs(n) |
+| `"useThread" is not exported from "@assistant-ui/react"`, or the same for another context hook | Removed in 0.15 | [Context hooks](./assistant-ui.md#015) |
+| `A parent AuiProvider exists` | A nested `AuiProvider` without `extends` | `extends={aui}` to add to the parent, `extends={null}` to isolate |
+| `AuiProvider: a \`config\` is required` | `value` was removed without a replacement | `config={AuiConfig({ ... })}`, built in the component body |
+| `You tried to define a tool with the name X, but it already exists` | The same tool is registered twice, often an old `<Tool />` next to a toolkit entry | Keep the [toolkit](./toolkits.md) entry |
+| The model never calls a tool after a move to `"use generative"` | The route does not import the toolkit | [Update the route](./toolkits.md#update-the-route) |
+| The model no longer sees interactable state | The route does not inject snapshots | [Legacy interactables](./toolkits.md#legacy-interactables) |
+| Type error where a runtime snapshot is passed as `ThreadState` or a sibling | The name now means the store selection | [0.16](./assistant-ui.md#016) |
+| `if (aui.thread)` is always true | Scope accessors are always truthy | `aui.thread.source != null` |
+| Two versions of `@assistant-ui/core` or `store` | Packages were updated one by one, or `@assistant-ui/react-ai-sdk` 1.3 is still installed | Update them together, then dedupe |
+| `Cannot find module '@/components/assistant-ui/thread'` | Elements moved into a folder | [Copied elements](./assistant-ui.md#copied-elements) |
+| The chat request sends an empty prompt or a promise | `convertToModelMessages` is async | `await` it, and pass `{ tools }` |
+| A system message in `messages` is rejected | AI SDK 7 default | Pass it as `instructions` |
+| `Error [ERR_REQUIRE_ESM]` for `ai` | AI SDK 7 ships ES modules only | Use `import`, on Node.js 22 or later |
+| Tooltips or menus stop working on React 18 | A copied component drops its `ref` | [React 18](./assistant-ui.md#react-18) |
 
-The current target is @assistant-ui/react 0.15.x, @assistant-ui/ai-sdk 0.0.x, ai 7.x, and @ai-sdk/react 4.x. Run npx assistant-ui@latest doctor and npx assistant-ui@latest info when a dependency mismatch remains.
+## Names in `@assistant-ui/react`
+
+| Old | Replacement | Gone or deprecated in |
+| --- | --- | --- |
+| `useAssistantRuntime`, `useThreadRuntime`, `useMessageRuntime`, `useComposerRuntime` | `useAui()` and its scopes | 0.15 |
+| `useThread`, `useMessage`, `useComposer`, `useThreadList`, `useThreadListItem`, `useAttachment`, `useMessagePart` | `useAuiState((s) => ...)` | 0.15 |
+| `aui.thread()`, `aui.message()`, `aui.composer()` | `aui.thread`, `aui.message`, `aui.composer` | 0.15, deprecated |
+| `useAui({ ... })`, `AuiProvider value` | `AuiConfig`, `config`, `extends` | 0.15, deprecated |
+| `s.tools.tools` | `s.tools.toolUIs` | 0.15 |
+| `"mcp-app"` in `groupPartByType` | `"standalone-tool-call"` | 0.15 |
+| `threadListItem.switchedTo`, `threadListItem.switchedAway` | `threads.selectionChanged` | 0.15, deprecated |
+| `useAssistantApi`, `useAssistantState`, `useAssistantEvent`, `AssistantIf` | `useAui`, `useAuiState`, `useAuiEvent`, `AuiIf` | 0.14 |
+| `useLocalThreadRuntime` | `useLocalRuntime` | 0.14 |
+| `unstable_useRemoteThreadListRuntime`, `unstable_RemoteThreadListAdapter` | The names without `unstable_` | 0.14 |
+| `getExternalStoreMessage` | `getExternalStoreMessages` | 0.14 |
+| `toAISDKTools`, `getEnabledTools` | `toToolsJSONSchema` from `assistant-stream` | 0.14 |
+| `runtime.threadList`, `runtime.switchToThread` | `runtime.threads`, `runtime.threads.switchToThread` | 0.14 |
+| `components` on iterator primitives | A children render function | 0.14, deprecated |
+| `ThreadPrimitive.If`, `MessagePrimitive.If`, `ComposerPrimitive.If`, `ThreadPrimitive.Empty` | `AuiIf` | 0.14, deprecated |
+| `ThreadPrimitive.ViewportSlack` | `topAnchorMessageClamp` on `ThreadPrimitive.Viewport` | 0.13 |
+| `thread.run-start` and other kebab-case events | `thread.runStart` | 0.12 |
+| `TextContentPart`, `useContentPart`, `ContentPartPrimitive` and siblings | The `MessagePart` names | 0.11 |
+| `MessagePrimitive.Content` | `MessagePrimitive.Parts` | 0.11 |
+| `makeAssistantTool`, `useAssistantTool`, `makeAssistantToolUI`, `useAssistantToolUI` | [A toolkit](./toolkits.md) | 0.16, deprecated |
+| `Interactables()`, `useAssistantInteractable`, `useInteractableState` | [The `unstable_` versions](./toolkits.md#legacy-interactables) | 0.16, deprecated |
+
+## Packages
+
+| Old | Replacement |
+| --- | --- |
+| `@assistant-ui/react-ai-sdk` | `@assistant-ui/ai-sdk`, same exports |
+| `@assistant-ui/react-generative-ui` | `@assistant-ui/generative-ui`, renderer in its `/react` subpath |
+| `@assistant-ui/react-ui`, `@assistant-ui/styles` | [Elements](../../elements/SKILL.md), copied into the project |
+| `@assistant-ui/react-edge` | `@assistant-ui/ai-sdk`, or `@assistant-ui/react-data-stream` for a data stream backend |
+| `@assistant-ui/cloud-ai-sdk` | `useChatRuntime({ cloud })`, or the `assistant-cloud` client |
+
+AI SDK names are in [the AI SDK table](./ai-sdk.md#what-changes-in-an-assistant-ui-route).

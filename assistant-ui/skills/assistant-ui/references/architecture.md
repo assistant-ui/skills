@@ -1,143 +1,117 @@
-# assistant-ui Architecture
+# How assistant-ui fits together
 
-## Layers
+## The layers
 
-Each layer depends only on the layers below it.
+| Layer | Owns | Where it lives |
+| --- | --- | --- |
+| Elements | Styling and layout | Your project, `components/assistant-ui/elements/` |
+| Primitives | Behavior, accessibility, keyboard support; no styles | `@assistant-ui/react` |
+| The `aui` client | One way to read state and call actions for every scope | `@assistant-ui/store`, re-exported by `@assistant-ui/react` |
+| Runtime | Messages, composer, the current run, branches, threads | `@assistant-ui/core`, plus an adapter package for the backend |
+| Backend | The model call, server tools, keys, authorization | Your server or an agent platform |
+| Assistant Cloud, optional | Stored threads, files, run reports, scores | A hosted service |
 
-### UI: elements and primitives
+Dependencies point downwards. An element never calls the backend; it calls an action such as `aui.composer.send()`, and the runtime does the rest. That is why the same `Thread` works with every runtime, and why a component that fetches messages itself is the wrong design.
 
-Primitives from `@assistant-ui/react` are unstyled, Radix-style parts (`ThreadPrimitive.Root`, `ComposerPrimitive.Input`, `MessagePrimitive.Parts`, ...) that read and write through the aui client, never against the backend directly. Elements are styled compositions of those primitives that the CLI copies into `components/assistant-ui/elements/`; runtime-connected ones carry the `.aui.tsx` suffix and standalone ones take props.
+## One turn
 
-### The aui client
+1. The user types in the composer. The draft is composer state, not a message yet.
+2. `send` turns the draft and its attachments into a user message and starts a run.
+3. The runtime collects the **model context**: instructions, app context, and the tools that the client offers. It sends that and the messages to the backend.
+4. The backend streams. The runtime converts each chunk into message parts, and `s.thread.isRunning` is true while it does.
+5. A frontend tool call runs in the browser, and its result starts the next request. A call that needs the user leaves the message in `requires-action` until someone answers.
+6. The run ends. The message status becomes `complete`, or `incomplete` with a reason.
 
-`useAui()` returns an `AssistantClient`: one property accessor per registered scope plus `subscribe` and `on`. Application code uses it instead of the runtime object.
+The components never see the wire format, so a backend change stays inside the runtime.
 
-```tsx
-import { useAui, useAuiState, useAuiEvent } from "@assistant-ui/react";
+## Two core runtimes
 
-const aui = useAui();
-aui.thread.append({ role: "user", content: [{ type: "text", text: "Hi" }] });
-aui.thread.message({ index: 0 }).reload();
-aui.thread.composer().send();
-aui.threads.switchToNewThread();
+Every runtime is built on one of these, which explains most differences between them.
 
-const messages = useAuiState((s) => s.thread.messages);
-useAuiEvent("threads.selectionChanged", ({ threadId, previousThreadId }) => {});
+- **Local** (`useLocalRuntime`): assistant-ui keeps the messages. You write one function that produces a reply. Editing, branching, and regenerating work without more code.
+- **External store** (`useExternalStoreRuntime`): you keep the messages. You pass them in and handle each action. A feature exists only if you pass its handler, so a missing Edit button usually means a missing `onEdit`.
+
+The LangGraph, LangChain, ADK, AG-UI, A2A, OpenCode, and AI SDK adapters are external stores that somebody already wrote.
+
+## Scopes
+
+A scope is a named piece of state with actions. The provider or primitive around a component decides which scopes it can reach.
+
+| Scope | Available |
+| --- | --- |
+| `threads`, `thread`, `composer` | Anywhere under `AssistantRuntimeProvider`; `composer` is the nearest one, the thread's or the edited message's |
+| `threadListItem` | In a thread list row, and for the open thread |
+| `message` | Inside `ThreadPrimitive.Messages` |
+| `part` | Inside `MessagePrimitive.Parts` |
+| `attachment` | Inside an attachments iterator |
+| `tools`, `suggestions`, `dataRenderers`, `modelContext` and scopes of other packages | Where a provider mounted them with `AuiConfig` |
+
+Reading a scope that is not there throws. A component that may render in either place reads `s.optional.message?.role`, which is `undefined` instead.
+
+```tsx title="app/runtime-provider.tsx"
+"use client";
+
+import {
+  AssistantRuntimeProvider,
+  AuiConfig,
+  Suggestions,
+  Tools,
+} from "@assistant-ui/react";
+import { useChatRuntime } from "@assistant-ui/ai-sdk";
+import type { ReactNode } from "react";
+import toolkit from "./toolkit";
+
+export function RuntimeProvider({ children }: { children: ReactNode }) {
+  const runtime = useChatRuntime();
+  const config = AuiConfig({
+    tools: Tools({ toolkit }),
+    suggestions: Suggestions(["What can you do?", "Summarize this page"]),
+  });
+  return (
+    <AssistantRuntimeProvider runtime={runtime} config={config}>
+      {children}
+    </AssistantRuntimeProvider>
+  );
+}
 ```
 
-Scopes: `threads`, `threadListItem`, `thread`, `message`, `part`, `composer`, `attachment`, `modelContext`, `suggestions`, `suggestion`, `chainOfThought`, `queueItem`, `tools`, `dataRenderers`, `unstable_interactables`, plus package scopes such as `mcp` and `span`.
+`AssistantRuntimeProvider` starts from an empty client. An `AuiProvider` placed around it contributes nothing, and there is no error. Put scopes in `config`, or nest an `AuiProvider extends={aui}` inside. The [runtime](../../runtime/SKILL.md) skill covers this in depth.
 
-An unavailable scope never throws at selection: `aui.thread` is always truthy, its `source` is `null`, and any other read throws. Guard with `aui.thread.source != null` or select through `s.optional.thread`.
+## Messages
 
-Scopes are declared with `AuiConfig` and mounted by a provider. `AssistantRuntimeProvider` installs an `AuiProvider` for the runtime's `threads` scope and merges anything you pass as `config`; nested subtrees add scopes with `<AuiProvider extends={aui} config={config}>`; `extends={null}` starts an isolated root. Configs are plain data and identity-insensitive.
+A thread is a tree of messages, and what you see is one path through it. Editing a message or regenerating a reply adds a sibling instead of overwriting, which is what a branch picker switches between.
 
-```tsx
-import { AssistantRuntimeProvider, AuiConfig, Tools } from "@assistant-ui/react";
+A message has a `role` (`user`, `assistant`, `system`), a list of parts, and `metadata`, whose `custom` object is yours.
 
-const config = AuiConfig({ tools: Tools({ toolkit }) });
-<AssistantRuntimeProvider runtime={runtime} config={config}>{children}</AssistantRuntimeProvider>;
-```
+| Part | Carries |
+| --- | --- |
+| `text`, `reasoning` | Text that streams |
+| `image`, `file` | Media; audio is a `file` with an `audio/*` MIME type |
+| `tool-call` | `toolName`, `args`, `argsText`, and later `result` |
+| `source` | A citation |
+| `data` | Your own payload, identified by `name` |
+| `generative-ui` | A component tree from the backend |
 
-### Runtime
+An assistant message also has a `status`:
 
-The object a runtime hook returns and the provider mounts. `thread` and `threads` are properties.
+| `status.type` | Meaning |
+| --- | --- |
+| `running` | Parts are still arriving |
+| `requires-action` | Waiting for a tool result, an approval, or an answer |
+| `complete` | Finished |
+| `incomplete` | Stopped early; `reason` is `cancelled`, `error`, `length`, `content-filter`, `tool-calls`, or `other` |
 
-```ts
-type AssistantRuntime = {
-  readonly thread: ThreadRuntime;
-  readonly threads: ThreadListRuntime;
-  registerModelContextProvider(provider: ModelContextProvider): Unsubscribe;
-};
+Render parts through `MessagePrimitive.Parts` and switch on `part.type`. Do not join the text of a message by hand to display it, because tool calls and reasoning sit between text parts.
 
-type ThreadRuntime = {
-  readonly composer: ThreadComposerRuntime;
-  getState(): ThreadState;
-  append(message: CreateAppendMessage): void;
-  startRun(config: CreateStartRunConfig): void;
-  resumeRun(config: CreateResumeRunConfig): void;
-  cancelRun(): void;
-  getMessageByIndex(idx: number): MessageRuntime;
-  getMessageById(messageId: string): MessageRuntime;
-  subscribe(callback: () => void): Unsubscribe;
-};
-```
+## Where a feature belongs
 
-`LocalRuntime` keeps conversation state inside assistant-ui and drives a `ChatModelAdapter`; every framework adapter (AI SDK, LangGraph, ADK, A2A, ...) builds on it. `ExternalStoreRuntime` delegates state to your store and calls your callbacks (`onNew`, `onEdit`, `onReload`, `onCancel`, `onRespondToToolApproval`). The runtime is framework neutral (`@assistant-ui/core`), which is why React Native and Ink share it.
+| You want to | Put it in |
+| --- | --- |
+| Change how something looks | The element source in the project |
+| Give the model a capability | A toolkit entry ([tools](../../tools/SKILL.md)) |
+| Tell the model about the page | Instructions or context ([copilots](../../copilots/SKILL.md)) |
+| Accept files, speak, dictate, collect feedback | An adapter on the runtime ([runtime](../../runtime/SKILL.md)) |
+| Save conversations | Cloud, or a history and thread list adapter ([thread-list](../../thread-list/SKILL.md)) |
+| Check who may do what | The backend, always |
 
-### Adapters, protocols, persistence
-
-Runtime adapters translate a backend's wire shape (AI SDK UI message stream, LangGraph events, ADK sessions, AG-UI events, A2A tasks) into thread state. Two generic protocols avoid a bespoke adapter: the AI SDK data stream and Assistant Transport (`assistant-stream`). Persistence is a separate seam: Assistant Cloud or your own `ThreadHistoryAdapter` and `RemoteThreadListAdapter`.
-
-## Data flow
-
-```
-User action (send)
-  → primitive calls aui.thread.composer().send()
-  → runtime appends the message and starts a run
-  → adapter streams parts from the backend into thread state
-  → subscribers notified, primitives and elements re-render
-```
-
-## Message model
-
-```ts
-type ThreadMessage = ThreadUserMessage | ThreadAssistantMessage | ThreadSystemMessage;
-
-type ThreadUserMessage = {
-  id: string;
-  role: "user";
-  content: readonly ThreadUserMessagePart[];
-  attachments: readonly CompleteAttachment[];
-  metadata: { custom: Record<string, unknown>; isOptimistic?: boolean };
-  createdAt: Date;
-};
-
-type ThreadAssistantMessage = {
-  id: string;
-  role: "assistant";
-  content: readonly ThreadAssistantMessagePart[];
-  status: MessageStatus;
-  metadata: {
-    steps: readonly ThreadStep[];
-    submittedFeedback?: { type: "positive" | "negative" };
-    timing?: MessageTiming;
-    custom: Record<string, unknown>;
-  };
-  createdAt: Date;
-};
-
-type MessageStatus =
-  | { type: "running" }
-  | { type: "requires-action"; reason: "interrupt" | "tool-calls" }
-  | { type: "complete"; reason: "stop" | "unknown" }
-  | { type: "incomplete"; reason: "cancelled" | "content-filter" | "error" | "length" | "other" | "tool-calls"; error?: ReadonlyJSONValue };
-```
-
-`status` is an object; branch on `status.type`. The two roles carry different part unions:
-
-```ts
-type ThreadUserMessagePart = TextMessagePart | ImageMessagePart | FileMessagePart | DataMessagePart | Unstable_AudioMessagePart;
-
-type ThreadAssistantMessagePart =
-  | TextMessagePart          // { type: "text"; text }
-  | ReasoningMessagePart     // { type: "reasoning"; text }
-  | ToolCallMessagePart      // { type: "tool-call"; toolCallId; toolName; args; argsText; result?; isError?; artifact?; approval?; messages? }
-  | SourceMessagePart        // { type: "source"; sourceType: "url"; id; url; title? }
-  | FileMessagePart          // { type: "file"; data; mimeType; filename? }
-  | ImageMessagePart         // { type: "image"; image; filename? }
-  | DataMessagePart          // { type: "data"; name; data }
-  | GenerativeUIMessagePart; // { type: "generative-ui"; spec }
-```
-
-In UI code you read `MessageState`: the message plus `parentId`, `index`, `isLast`, `branchNumber`, `branchCount`, `parts` (part data with per-part status), `composer` (the edit composer), `isCopied`, and `isHovering`. Metadata a backend attaches outside the fixed shape lands under `metadata.custom`.
-
-## Branching
-
-Messages form a tree. Editing or reloading creates a sibling branch; `BranchPickerPrimitive` and `aui.message.switchToBranch({ position })` move between them.
-
-```
-User: "Hello"
-  └─ Assistant: "Hi there!"
-       ├─ User: "Tell me a joke"  → Assistant: "Why did..."   (current)
-       └─ User: "Tell me a fact"  → Assistant: "The sun..."   (edit)
-```
+More: [Architecture](https://www.assistant-ui.com/docs/architecture), [Runtime](https://www.assistant-ui.com/docs/concepts/runtime), [Messages and parts](https://www.assistant-ui.com/docs/concepts/messages).

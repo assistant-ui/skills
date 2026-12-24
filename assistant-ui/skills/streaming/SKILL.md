@@ -1,152 +1,140 @@
 ---
 name: streaming
-description: "Streaming wire protocols and backend helpers for assistant-ui, built on the assistant-stream package. Use when building a custom streaming endpoint outside the Vercel AI SDK with createAssistantStreamResponse, createAssistantStream, or createAssistantStreamController; choosing between the Data Stream protocol (useDataStreamRuntime, DataStreamEncoder, DataStreamDecoder) and the Assistant Transport protocol (AssistantTransportEncoder, AssistantTransportDecoder); decoding a response with AssistantStream.fromResponse, UIMessageStreamDecoder, or PlainTextDecoder; or wiring resumable streams through assistant-stream/resumable with in-memory, Redis, or ioredis stores. Route here for wire level symptoms: an unexpected part-start or text-delta shape, a tool call that never settles, a part that silently drops, a Content-Type mismatch, or a reload that cannot resume a response. For runtime hooks use runtime; for AI SDK route handlers without a custom protocol use setup; for cloud persistence use cloud."
+description: "Connects a custom streaming backend to assistant-ui and makes answers survive a reload. Use when writing an endpoint with assistant-stream (createAssistantStreamResponse, AssistantTransportEncoder), wiring useDataStreamRuntime or useAssistantTransportRuntime, reading or producing the wire formats, adding resumable streams (createResumableStreamContext, the resumable option of AssistantChatTransport), or streaming from Python with create_run, DataStreamResponse or DurableAGUI. For a first AI SDK route or an AG-UI frontend use setup; for a hand-written ChatModelAdapter use runtime."
 license: MIT
 ---
 
-# assistant-ui Streaming
+# Streaming
 
-**Always consult [assistant-ui.com/llms.txt](https://www.assistant-ui.com/llms.txt) for the latest API.**
+`assistant-stream` turns the output of an agent into bytes and back into message parts. You need it when your backend is not an AI SDK route, or when an answer has to outlive the request that started it.
 
-`assistant-stream` is the wire layer underneath assistant-ui's chat runtimes. It normalizes every backend into one stream of `AssistantStreamChunk` values, ships encoders and decoders for three wire formats, and adds a resumable-stream layer on top of any of them. If your backend already speaks the Vercel AI SDK, you rarely touch this package directly (`streamText` plus `toUIMessageStream` is enough); reach for it when you write a custom endpoint, need to decode a stream yourself, or want resumable streams.
+Written for the 0.16 release line. If the project has other versions installed, trust the types in its node_modules, then the docs: add .mdx to any docs URL for Markdown, or start at [llms.txt](https://www.assistant-ui.com/llms.txt).
 
-## References
+## Choose the protocol
 
-- [./references/data-stream.md](./references/data-stream.md) -- the Data Stream protocol, `useDataStreamRuntime`, and its wire format
-- [./references/assistant-transport.md](./references/assistant-transport.md) -- the Assistant Transport SSE format and the `useAssistantTransportRuntime` state-snapshot runtime
-- [./references/encoders.md](./references/encoders.md) -- the encoder and decoder catalog, `PlainTextEncoder`, `UIMessageStreamDecoder`, accumulators, and debugging
-- [./references/resumable.md](./references/resumable.md) -- `assistant-stream/resumable`: context, stores, and client wiring
+| The backend | Use | Go to |
+| --- | --- | --- |
+| Calls `streamText` from the AI SDK, or converts its run to a UI message stream (the TypeScript OpenAI Agents SDK does, with `createAiSdkUiMessageStreamResponse`) | `useChatRuntime`. Nothing in this skill is needed, except resumable streams. | [setup, AI SDK](../setup/references/ai-sdk.md) |
+| Already speaks AG-UI, as Pydantic AI does | `useAgUiRuntime` | [setup, AG-UI](../setup/references/ag-ui.md), and [python](./references/python.md) for runs that outlive the browser |
+| Is yours to write, and answers one message at a time with text, reasoning and tool calls | Data stream: `createAssistantStreamResponse` with `useDataStreamRuntime` | below, and [data-stream](./references/data-stream.md) |
+| Is yours to write, and the agent owns a state object (messages plus a plan, files, progress) that the UI should mirror | Assistant Transport: state operations with `useAssistantTransportRuntime` | [assistant-transport](./references/assistant-transport.md) |
+| Has a fixed format you cannot change | A `ChatModelAdapter` that parses it | [setup, custom backend](../setup/references/custom-backend.md) |
 
-## When to use it
+The deciding question between the two custom protocols is who owns the conversation. With the data stream, the browser holds the thread and posts every message on each request. With Assistant Transport, the server state is the truth, and the browser posts commands such as `add-message`. Take the data stream unless the UI has to show agent state that is not a message.
 
-```
-Streaming the model call through the Vercel AI SDK?
-├─ Yes → streamText + toUIMessageStream/createUIMessageStreamResponse (or result.toUIMessageStreamResponse())
-│        assistant-stream is optional: only needed to decode the response yourself or add resumable streams
-└─ No → build the response with assistant-stream
-    ├─ Emitting message parts (text, reasoning, tool calls) → Data Stream
-    └─ Streaming a full agent state snapshot with custom commands → Assistant Transport
-```
-
-## Installation
+## Data stream in two files
 
 ```bash
-npm install assistant-stream
+npm install assistant-stream @assistant-ui/react-data-stream
 ```
 
-`@assistant-ui/ai-sdk` is the current AI SDK integration package (framework neutral); `@assistant-ui/react-ai-sdk` still re-exports the same API for older installs but new code should import from `@assistant-ui/ai-sdk`.
+`runAgent` stands for your own model or agent loop.
 
-## Build a custom streaming response
-
-`createAssistantStreamResponse` runs a callback with an `AssistantStreamController` and returns a `Response` encoded as Data Stream (see [data-stream.md](./references/data-stream.md) for the alternative encoders).
-
-```ts
+```ts title="app/api/chat/route.ts"
 import { createAssistantStreamResponse } from "assistant-stream";
+import { runAgent } from "@/lib/agent";
 
 export async function POST(req: Request) {
+  const { messages, system, tools } = await req.json();
+
   return createAssistantStreamResponse(async (controller) => {
-    controller.appendText("Hello ");
-    controller.appendText("world!");
-
-    controller.appendReasoning("Checking the forecast first.", {
-      unstable_summary: "Looking up the weather",
-    });
-
-    controller.appendSource({
-      type: "source",
-      sourceType: "url",
-      id: "s1",
-      url: "https://example.com/forecast",
-      title: "Forecast",
-    });
-
-    const tool = controller.addToolCallPart({ toolName: "get_weather" });
-    tool.argsText.append('{"city":"NYC"}');
-    tool.argsText.close();
-    tool.setResponse({ result: { temperature: 22 } });
-
-    controller.close();
+    try {
+      for await (const event of runAgent({
+        messages,
+        system,
+        tools,
+        signal: req.signal,
+      })) {
+        if (event.type === "text") controller.appendText(event.text);
+        if (event.type === "tool") {
+          const call = controller.addToolCallPart({
+            toolCallId: event.id,
+            toolName: event.name,
+            args: event.args,
+          });
+          call.setResponse({ result: event.result });
+        }
+      }
+    } catch (error) {
+      console.error(error);
+      controller.enqueue({
+        type: "error",
+        path: [],
+        error: "The agent failed. Try again.",
+      });
+    }
   });
 }
 ```
 
-`close()` closes any part still open and ends the stream; an uncaught throw inside the callback is turned into an `error` chunk automatically.
+```tsx title="app/page.tsx"
+"use client";
 
-## AssistantStreamController
+import { AssistantRuntimeProvider } from "@assistant-ui/react";
+import { useDataStreamRuntime } from "@assistant-ui/react-data-stream";
+import { Thread } from "@/components/assistant-ui/elements/thread.aui";
 
-Every server-side stream, whichever encoder ends up wrapping it, is written through this controller (`createAssistantStream`, `createAssistantStreamController`, and `createAssistantStreamResponse` all hand you one).
+export default function Page() {
+  const runtime = useDataStreamRuntime({ api: "/api/chat" });
 
-| Method | Signature | Notes |
+  return (
+    <AssistantRuntimeProvider runtime={runtime}>
+      <main className="h-dvh">
+        <Thread />
+      </main>
+    </AssistantRuntimeProvider>
+  );
+}
+```
+
+`createAssistantStreamResponse` returns a standard `Response`, so it works in any Fetch style server. In Express or Fastify, copy the status and headers, then pipe `Readable.fromWeb(response.body)` into the response object.
+
+## The controller
+
+`createAssistantStreamResponse`, `createAssistantStream` and `createAssistantStreamController` all hand you the same `AssistantStreamController`.
+
+| Method | What it does |
+| --- | --- |
+| `appendText(delta)` | Extends the open text part, or opens one. |
+| `appendReasoning(delta, { unstable_summary }?)` | The same for reasoning. Passing options always opens a new part. |
+| `addTextPart()`, `addReasoningPart()` | Opens a part and returns `{ append, close }`. Close it yourself. |
+| `addToolCallPart(name)` or `addToolCallPart({ toolCallId, toolName, args, argsText, response, providerExecuted })` | Opens a tool call and returns `{ argsText, setResponse, setApproval, close }`. |
+| `appendSource(part)`, `appendFile(part)`, `appendData(part)` | Adds a complete part. The object must carry its own `type`: `"source"`, `"file"` or `"data"`. |
+| `withParentId(id)` | Returns a controller whose parts carry `parentId`. |
+| `merge(stream)` | Splices another `AssistantStream` in at the current position. |
+| `enqueue(chunk)` | Sends a raw chunk, for what has no helper: `error`, `step-start`, `message-finish`, `update-state`. Message-level chunks take `path: []`. |
+
+`setResponse` takes `{ result, isError?, artifact?, modelContent?, isPreliminary? }`. A final response closes the call and later ones are ignored. A preliminary response keeps it open.
+
+## Rules
+
+- Close every part you open explicitly. The response ends only when all parts are closed. `setResponse` closes a tool call. `argsText.close()` alone does not. If you catch an error while a part is open, close it.
+- For a tool that the browser runs, stream the call without a response, call `close()` on it, and finish the message with `finishReason: "tool-calls"`. The runtime runs the tool and posts again only for that finish reason. See [data-stream](./references/data-stream.md#tools-the-browser-runs).
+- Catch errors yourself. An error thrown in the callback reaches the browser as `String(error)`, message included.
+- Pass `req.signal` to the model call so that Stop also stops the spending. With resumable streams do the opposite, because there a closed connection must not end the run.
+
+## Gotchas
+
+| Symptom | Cause | Fix |
 | --- | --- | --- |
-| `appendText` | `(textDelta: string) => void` | Opens a text part on first call, appends to it on the next |
-| `appendReasoning` | `(reasoningDelta: string, options?: { unstable_summary?: string }) => void` | Passing `options` always opens a new part, so a summary lands on a part of its own |
-| `appendSource` | `(part: SourcePart) => void` | `SourcePart` is `{ type: "source", sourceType: "url", id, url, title?, parentId? }` |
-| `appendFile` | `(part: FilePart) => void` | `FilePart` is `{ type: "file", data, mimeType, parentId? }` |
-| `appendData` | `(part: DataPart) => void` | `DataPart` is `{ type: "data", name, data, parentId? }`, a named app-defined part |
-| `addTextPart` | `() => TextStreamController` | Explicit `{ append(text), close() }` writer, for interleaving with other parts |
-| `addReasoningPart` | `(options?) => TextStreamController` | Same writer shape as `addTextPart` |
-| `addToolCallPart` | `(toolName: string) => ToolCallStreamController` | Generates a `toolCallId`; see the object overload below for a stable id |
-| `addToolCallPart` | `(init: ToolCallPartInit) => ToolCallStreamController` | `{ toolCallId?, toolName, argsText?, args?, response? }` |
-| `enqueue` | `(chunk: AssistantStreamChunk) => void` | Raw escape hatch; prefer the helpers above |
-| `merge` | `(stream: AssistantStream) => void` | Splices another `AssistantStream`'s parts into this one |
-| `withParentId` | `(parentId: string) => AssistantStreamController` | Returns a controller whose writes attach `parentId` (nested or related parts) |
-| `close` | `() => void` | Closes the open part, then the stream |
+| The answer is complete but the thread keeps running | A part was opened and never closed, usually a tool call without a result | Call `close()` on it |
+| `Stream ended abruptly without receiving [DONE] marker` | The browser cannot read `x-vercel-ai-data-stream`, so the runtime expected a UI message stream. A warning says so, but only in development and once per page load | On a cross-origin API, list the header in `Access-Control-Expose-Headers`, or pass `protocol: "data-stream"`. If the header arrives, look at the raw response, see [encoders](./references/encoders.md#debug-a-stream) |
+| A cut-off answer looks complete | The data stream has no end marker, so a connection that closes early is not an error | Send `message-finish` at the end, and treat a message without a finish reason as incomplete |
+| The browser runs a tool and then nothing happens | The message finished with another reason than `tool-calls` | Enqueue a `message-finish` chunk with `tool-calls` |
+| A source, file or data part never shows up | The part object has no `type` | Add the `type` field |
+| Text arrives in one block at the end | Something between the server and the browser buffers or compresses the body | Turn buffering off for this route |
 
-`addToolCallPart` returns a `ToolCallStreamController`: `{ argsText: TextStreamController, setResponse(response), close() }`. `setResponse` takes `{ result, artifact?, isError?, modelContent?, messages? }` (the shape returned by a `ToolResponse`), closes the part automatically, and ignores a second call.
+## References
 
-## Stream events and part types
+- [data-stream](./references/data-stream.md): `useDataStreamRuntime` in full: request body, tools, approvals, options, and every frame of the format.
+- [assistant-transport](./references/assistant-transport.md): build a state streaming agent endpoint, convert its state, handle commands, editing and resume.
+- [encoders](./references/encoders.md): decode or re-encode a stream yourself, the chunk types, a custom encoder, debugging.
+- [resumable](./references/resumable.md): keep an answer running through a reload, with stores, Stop, ownership and deployment.
+- [python](./references/python.md): the Python package: `create_run`, FastAPI, LangGraph, resumable streams, and durable AG-UI threads for Pydantic AI.
 
-Every decoder, regardless of wire format, yields the same normalized `AssistantStreamChunk` union (`{ path: number[] } & { type, ... }`):
+## Related skills
 
-| `type` | Extra fields |
-| --- | --- |
-| `part-start` | `part: PartInit` (see below) |
-| `part-finish` | none |
-| `tool-call-args-text-finish` | none |
-| `text-delta` | `textDelta: string` |
-| `annotations` | `annotations: ReadonlyJSONValue[]` |
-| `data` | `data: ReadonlyJSONValue[]` |
-| `step-start` | `messageId: string` |
-| `step-finish` | `finishReason, usage: { inputTokens, outputTokens }, isContinued: boolean` |
-| `message-finish` | `finishReason, usage` |
-| `result` | `result, isError: boolean, artifact?, modelContent?, messages?` |
-| `error` | `error: string, code?, severity?: "critical" \| "warning" \| "info"` |
-| `update-state` | `operations: AssistantTransportStateOperation[]` (see [assistant-transport.md](./references/assistant-transport.md)) |
-
-`PartInit` (the `part` field of `part-start`) is one of six part types, every variant carrying an optional `parentId`:
-
-| `type` | Extra fields |
-| --- | --- |
-| `text` | none |
-| `reasoning` | `unstable_summary?: string` |
-| `tool-call` | `toolCallId: string, toolName: string` |
-| `source` | `sourceType: "url", id, url, title?` |
-| `file` | `data: string, mimeType: string` |
-| `data` | `name: string, data: ReadonlyJSONValue` |
-
-## Common Gotchas
-
-**`appendSource`, `appendFile`, or `appendData` silently drops the part**
-- Pass the full part object including its `type` field (`"source"`, `"file"`, or `"data"`); the method name does not imply it for you.
-
-**A tool call never settles in the UI**
-- `addToolCallPart` needs a `toolName`; the id is generated for you unless you pass one. Close `argsText` (or call `setResponse`, which closes it for you) or the part never finishes. Register the rendering with a `"use generative"` toolkit, not the deprecated `makeAssistantToolUI`; see [tools](../tools/SKILL.md).
-
-**Two separate reasoning parts merge into one on the client**
-- On the Data Stream wire, a reasoning part-start frame is only sent when `unstable_summary` is set; a plain `appendReasoning(text)` call travels only as text deltas, and the decoder has nothing else to tell it a new part started. Opening two summary-less reasoning parts back to back (for example around a tool call) reconstructs as one continuous reasoning part on the client. Give each part a `unstable_summary` (even an empty-feeling one) or route the tool call through a separate message step to keep them distinct.
-
-**Stream not updating the UI**
-- Check the Content-Type against the encoder you actually used: `DataStreamEncoder` (the `createAssistantStreamResponse` default) sends `text/plain; charset=utf-8` with `x-vercel-ai-data-stream: v1`, not `text/event-stream`. `AssistantTransportEncoder` and the AI SDK's UI message stream do send `text/event-stream`.
-
-**Decoder throws "Stream ended abruptly without receiving [DONE] marker"**
-- `AssistantTransportDecoder` and `UIMessageStreamDecoder` require the terminal `[DONE]` sentinel; a proxy, CDN, or middleware that buffers or truncates the body breaks this. `DataStreamDecoder` has no such marker.
-
-**`createAssistantStreamResponse` always encodes as Data Stream**
-- It hard-codes `DataStreamEncoder`. For a different wire format, encode manually: `AssistantStream.toResponse(createAssistantStream(callback), new AssistantTransportEncoder())`, or use `createAssistantStreamController` and encode the returned stream yourself.
-
-## Related Skills
-
-- [runtime](../runtime/SKILL.md) -- `useLocalRuntime`, `useExternalStoreRuntime`, and the `useAssistantTransportRuntime` React hook and state hooks
-- [setup](../setup/SKILL.md) -- scaffolding an AI SDK route handler and `useChatRuntime`
-- [tools](../tools/SKILL.md) -- `"use generative"` toolkits and tool-call rendering
-- [cloud](../cloud/SKILL.md) -- persisting streamed threads and messages with assistant-cloud
+- [setup](../setup/SKILL.md): AI SDK, AG-UI, LangGraph and other ready-made runtimes.
+- [runtime](../runtime/SKILL.md): `ChatModelAdapter`, external stores, history and other adapters.
+- [tools](../tools/SKILL.md): define tools and their UI, and ask for approval.
+- [cloud](../cloud/SKILL.md): store threads and messages.

@@ -1,79 +1,113 @@
 # LangSmith
 
-LangSmith traces AI SDK calls through `wrapAISDK(ai)`. Use this backend path when the route talks to AI SDK directly and LangSmith traces, datasets, prompt versioning, and evaluations belong with LangChain or LangGraph tooling. A LangGraph Cloud backend already has its own tracing path.
+LangSmith has its own integration for AI SDK 7, `LangSmithTelemetry`. It does not use OpenTelemetry, so it needs no `instrumentation.ts` and no `@ai-sdk/otel`.
 
-## Environment
-
-```sh
-LANGSMITH_TRACING=true
-LANGSMITH_API_KEY=lsv2_pt_...
-LANGSMITH_PROJECT=assistant-ui
-```
-
-`LANGSMITH_PROJECT` selects the receiving project. LangSmith uses its default project when the variable is omitted.
+A LangGraph backend traces itself. Use this page only for a route that calls the AI SDK directly.
 
 ## Install
 
-```sh
-npm install langsmith
+```bash
+npm install ai@latest langsmith ws
 ```
 
-## Wrap the AI SDK namespace
+```bash title=".env.local"
+LANGSMITH_TRACING=true
+LANGSMITH_API_KEY=lsv2_pt_...
+LANGSMITH_PROJECT=my-app
+```
 
-`wrapAISDK(ai)` returns traced `generateText`, `streamText`, `generateObject`, and `streamObject`. Destructure the function the route calls. `convertToModelMessages` remains on the unwrapped `ai` namespace.
+Nothing is sent unless `LANGSMITH_TRACING` is `true`. Without `LANGSMITH_PROJECT` the traces go to the default project.
 
-```ts
-import * as ai from "ai";
-import { wrapAISDK } from "langsmith/experimental/vercel";
+## Trace the chat route
+
+Pass the integration on the call. That way each trace carries its own user and thread, and the flush uses the same client:
+
+```ts title="app/api/chat/route.ts"
 import { openai } from "@ai-sdk/openai";
-import type { UIMessage } from "ai";
+import {
+  convertToModelMessages,
+  createUIMessageStreamResponse,
+  streamText,
+  toUIMessageStream,
+  type UIMessage,
+} from "ai";
+import { Client } from "langsmith";
+import { LangSmithTelemetry } from "langsmith/experimental/vercel";
+import { after } from "next/server";
+import { getSession } from "@/lib/session";
 
-const { streamText } = wrapAISDK(ai);
+const client = new Client();
 
 export async function POST(req: Request) {
-  const { messages }: { messages: UIMessage[] } = await req.json();
+  const session = await getSession();
+  if (!session) return new Response("Unauthorized", { status: 401 });
+
+  const { id, messages }: { id: string; messages: UIMessage[] } =
+    await req.json();
 
   const result = streamText({
-    model: openai("gpt-5.6-luna"),
-    messages: await ai.convertToModelMessages(messages),
+    model: openai("gpt-6-luna"),
+    messages: await convertToModelMessages(messages),
+    abortSignal: req.signal,
+    telemetry: {
+      integrations: LangSmithTelemetry({
+        client,
+        name: "chat",
+        metadata: { thread_id: id, user_id: session.userId },
+      }),
+    },
   });
 
-  return result.toUIMessageStreamResponse();
+  after(() => client.awaitPendingTraceBatches());
+
+  return createUIMessageStreamResponse({
+    stream: toUIMessageStream({ stream: result.stream }),
+  });
 }
 ```
 
-## Add trace metadata
+- `thread_id` in the metadata groups the traces of one conversation into a LangSmith thread. The integration puts the metadata on child runs too, which LangSmith requires for thread totals.
+- `after()` keeps a serverless function alive until the batch is sent. Outside Next.js, use the platform's `waitUntil`, or await the call after the stream has finished.
+- `getSession` stands for the app's own session check.
 
-`createLangSmithProviderOptions` creates the `langsmith` provider option. `name` becomes the run name and `metadata` provides filter fields. Resolve `userId` and `threadId` from application state instead of sending placeholders.
+## Trace every call
 
-```ts
-import { createLangSmithProviderOptions } from "langsmith/experimental/vercel";
+To trace the whole app with one name and no per-request metadata, register it once, for example in the `register()` function of `instrumentation.ts`:
 
-const result = streamText({
-  model: openai("gpt-5.6-luna"),
-  messages: await ai.convertToModelMessages(messages),
-  providerOptions: {
-    langsmith: createLangSmithProviderOptions({
-      name: "chat-completion",
-      metadata: { userId, threadId },
-    }),
-  },
+```ts title="instrumentation.ts"
+import { registerTelemetry } from "ai";
+import { LangSmithTelemetry } from "langsmith/experimental/vercel";
+
+export function register() {
+  registerTelemetry(LangSmithTelemetry());
+}
+```
+
+A call with its own `telemetry.integrations` ignores the registered ones. If the app also sends OpenTelemetry spans to Assistant Cloud or Langfuse, list both on that call: `integrations: [LangSmithTelemetry({ client }), new OpenTelemetry()]`.
+
+## Leave content out
+
+`processInputs` and `processOutputs` rewrite what the root run stores, and `processChildLLMRunInputs` and `processChildLLMRunOutputs` do the same for each model call. Set all four when prompts must not leave the server:
+
+```ts title="lib/langsmith.ts"
+import { LangSmithTelemetry } from "langsmith/experimental/vercel";
+
+const hidden = () => ({ hidden: true });
+
+export const privateTelemetry = LangSmithTelemetry({
+  processInputs: hidden,
+  processOutputs: hidden,
+  processChildLLMRunInputs: hidden,
+  processChildLLMRunOutputs: hidden,
 });
 ```
 
-## Flush before a serverless exit
+`telemetry: { recordInputs: false, recordOutputs: false }` on the call removes prompts and answers before any integration sees them.
 
-Serverless functions can exit before LangSmith sends pending trace batches. Flush the client before the runtime exits.
+## Gotchas
 
-```ts
-import { Client } from "langsmith";
+- **`wrapAISDK` is for AI SDK 5 and 6.** LangSmith documents `LangSmithTelemetry` for version 7. Do not use both on one call.
+- **Flushing a different client sends nothing.** `awaitPendingTraceBatches()` waits only for the client it is called on, so pass that client to `LangSmithTelemetry`.
+- **The import path contains `experimental`.** It can change with a `langsmith` release, so pin the version.
 
-const client = new Client();
-await client.awaitPendingTraceBatches();
-```
-
-## Verify
-
-Send a message and inspect the selected LangSmith project after a few seconds. Confirm a run named `chat-completion` or the default `streamText` name, populated inputs and outputs, token usage and latency, and metadata fields that can be used as filters.
-
-Do not add AI SDK `experimental_telemetry` just for LangSmith. That flag emits OpenTelemetry spans for the Langfuse path. `wrapAISDK` is LangSmith's tracing path, and the route must call the wrapped function.
+More in LangSmith's [AI SDK guide](https://docs.langchain.com/langsmith/trace-with-vercel-ai-sdk).

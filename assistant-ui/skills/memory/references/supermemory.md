@@ -60,7 +60,7 @@ export async function POST(req: Request) {
     system,
   }: { id: string; messages: UIMessage[]; system?: string } = await req.json();
 
-  const model = withSupermemory(openai("gpt-5.6-luna"), {
+  const model = withSupermemory(openai("gpt-6-luna"), {
     namespace,
     id,
     mode: "full",
@@ -125,7 +125,9 @@ Map each `{ id, memory }` item to a chip `{ id, text: memory, change: "existing"
 The saved conversation's document id is the thread id, so when a thread is deleted, delete its document as well. Like `forget`, it can succeed with ids in `errors`: a document that is still processing can't be deleted yet, so retry it once it's done.
 
 ```ts
-const { errors } = await client.documents.delete(namespace, { ids: [threadId] });
+const { errors } = await client.documents.delete(namespace, {
+  ids: [threadId],
+});
 ```
 
 ## Profile buckets

@@ -1,214 +1,208 @@
 # Server-side MCP
 
-An MCP server publishes tools that any MCP-aware client can call. The client lives on your server, inside the AI SDK route handler: it connects, lists tools, and hands the map to `streamText`. The tool calls then flow through the ordinary assistant-ui tool-call rendering.
+Gives the model the tools of MCP servers that you choose. The MCP client runs in your route, so credentials stay on the server, and the calls reach the browser as ordinary backend tool calls.
 
-For servers the end user adds and authenticates in the browser, use the [react-mcp skill](../../react-mcp/SKILL.md) instead.
+- [Which MCP feature](#which-mcp-feature)
+- [Declare the servers](#declare-the-servers)
+- [The route](#the-route)
+- [Render the calls](#render-the-calls)
+- [Choose, rename and gate tools](#choose-rename-and-gate-tools)
+- [Connection lifetime](#connection-lifetime)
+- [Without a toolkit](#without-a-toolkit)
+- [Gotchas](#gotchas)
 
-## Contents
+## Which MCP feature
 
-- [Install](#install) | [Declare servers in the toolkit](#declare-servers-in-the-toolkit) | [Disabling a server or a tool](#disabling-a-server-or-a-tool) | [Prefixing tool names](#prefixing-tool-names) | [The route with AISDKToolkit](#the-route-with-aisdktoolkit) | [Manual MCP client](#manual-mcp-client) | [Rendering MCP tool calls](#rendering-mcp-tool-calls) | [Approval before an MCP tool runs](#approval-before-an-mcp-tool-runs) | [Notes](#notes)
+| Goal | Use |
+| --- | --- |
+| The model uses servers you picked | this file |
+| End users add and sign in to their own servers | the [react-mcp skill](../../react-mcp/SKILL.md); its client runs in the browser |
+| An MCP tool's HTML widget shows in the thread | [mcp-apps.md](./mcp-apps.md), on top of this file |
+| The user's browser agent calls your app's tools | [webmcp.md](./webmcp.md) |
 
-## Install
+## Declare the servers
 
-```bash
-npm install @ai-sdk/mcp
-```
+Put them in a module that only server code imports. `@ai-sdk/mcp` comes with `@assistant-ui/ai-sdk`, so there is nothing to install.
 
-For stdio transports, which are for local development only, also install `@modelcontextprotocol/sdk`.
+```ts title="app/mcp-toolkit.ts"
+import "server-only";
+import { defineMcpToolkit } from "@assistant-ui/react";
 
-## Declare servers in the toolkit
-
-`defineMcpToolkit` is a spreadable fragment. Each entry key names the server connection, not a tool: the server publishes the actual tool names. Use a readable key, because it appears in connection, listing, and close errors.
-
-```tsx title="app/toolkit.tsx"
-"use generative";
-
-import { defineMcpToolkit, defineToolkit } from "@assistant-ui/react";
-
-export default defineToolkit({
-  ...defineMcpToolkit({
-    github: {
+export const mcpToolkit = defineMcpToolkit({
+  github: {
+    server: {
       type: "http",
-      url: "https://mcp.example.com/mcp",
+      url: process.env.GITHUB_MCP_URL!,
+      headers: { Authorization: `Bearer ${process.env.GITHUB_MCP_TOKEN}` },
       connectionTimeout: 10_000,
     },
-  }),
-  // your own tools
-});
-```
-
-`connectionTimeout` is optional and measured in milliseconds. It bounds the whole readiness path, `createMCPClient()` plus `tools()`, so a bad URL or a hanging local process cannot stall the route.
-
-## Disabling a server or a tool
-
-Pass `{ server, disabled }` when a server should stay configured but expose nothing for this request, for example missing credentials or plan gating. Pass `tools` to hide individual MCP tools while the server stays enabled.
-
-```tsx
-defineMcpToolkit({
-  docs: {
-    server: { type: "http", url: process.env.DOCS_MCP_URL! },
-    disabled: !process.env.DOCS_MCP_URL,
-    tools: { deleteDocument: { disabled: !userCanDelete } },
+    prefix: "github_",
   },
 });
 ```
 
-## Prefixing tool names
+Each key names a connection and appears in error messages. The server supplies the tool names. An entry without options can be the server config itself.
 
-When two servers publish the same tool name, give each entry a `prefix` so the model sees distinct names.
+| `type` | Fields |
+| --- | --- |
+| `http` (Streamable HTTP) or `sse` | `url`, `headers`, `redirect`, `connectionTimeout` |
+| `stdio` (a local process; not on edge or worker runtimes) | `command`, `args`, `env`, `cwd`, `connectionTimeout` |
 
-```tsx
+`connectionTimeout` is in milliseconds and covers connecting plus listing tools. There is none by default, so a server that hangs stalls the chat. HTTP redirects are refused unless `redirect` is `"follow"`.
+
+You can also spread `...defineMcpToolkit({ ... })` into a `"use generative"` toolkit. Do that only when the config holds no secret and no `process.env`, because the client build keeps the call exactly as written.
+
+## The route
+
+```ts title="app/api/chat/route.ts"
+import { openai } from "@ai-sdk/openai";
+import { AISDKToolkit, type FrontendTools } from "@assistant-ui/ai-sdk";
+import {
+  convertToModelMessages,
+  createUIMessageStreamResponse,
+  isStepCount,
+  streamText,
+  toUIMessageStream,
+  type UIMessage,
+} from "ai";
+import { mcpToolkit } from "../../mcp-toolkit";
+import toolkit from "../../toolkit";
+
+export async function POST(req: Request) {
+  const { messages, tools }: { messages: UIMessage[]; tools?: FrontendTools } =
+    await req.json();
+
+  const aiToolkit = new AISDKToolkit({
+    toolkit: { ...toolkit, ...mcpToolkit },
+  });
+  const close = () => aiToolkit.close();
+
+  try {
+    const aiSDKTools = await aiToolkit.tools({ frontend: tools ?? {} });
+
+    const result = streamText({
+      model: openai("gpt-6-luna"),
+      messages: await convertToModelMessages(messages, { tools: aiSDKTools }),
+      tools: aiSDKTools,
+      stopWhen: isStepCount(10),
+      experimental_toolApprovalSecret: process.env.TOOL_APPROVAL_SECRET,
+      abortSignal: req.signal,
+      onEnd: close,
+      onAbort: close,
+      onError: async ({ error }) => {
+        console.error(error);
+        await close();
+      },
+    });
+
+    return createUIMessageStreamResponse({
+      stream: toUIMessageStream({ stream: result.stream }),
+    });
+  } catch (error) {
+    await close().catch(() => {});
+    throw error;
+  }
+}
+```
+
+`onEnd` does not run when the model call fails before its first step finishes, so `onError` closes too. Closing twice is harmless.
+
+The route calls the MCP server with your token for whoever posts to it. Authenticate the user before you deploy, give the token only the scopes the chat needs, and gate tools that change something as shown [below](#choose-rename-and-gate-tools).
+
+## Render the calls
+
+`ToolFallback` shows every call without setup. For your own renderer, add an `externalTool()` entry to the toolkit the client mounts. The key is the model-visible name, prefix included:
+
+```tsx title="app/toolkit.tsx"
+"use generative";
+
+import { defineToolkit, externalTool } from "@assistant-ui/react";
+import { IssueCard } from "./issue-card";
+
 export default defineToolkit({
-  ...defineMcpToolkit({
-    docs: {
-      server: { type: "http", url: "https://docs.example.com/mcp" },
-      prefix: "docs_",
-    },
-    github: {
-      server: { type: "http", url: "https://github.example.com/mcp" },
-      prefix: "github_",
-    },
-  }),
+  github_get_issue: {
+    execute: externalTool(),
+    render: IssueCard,
+  },
 });
 ```
 
-The model then receives `docs_search` and `github_search`. Renderer keys and approval keys must use the prefixed name.
+The result is the raw MCP `CallToolResult`, not the object inside it:
 
-## The route with AISDKToolkit
+```tsx title="app/issue-card.tsx"
+import type { ToolCallMessagePartComponent } from "@assistant-ui/react";
 
-`AISDKToolkit.tools()` opens the MCP clients declared in the toolkit, merges their tools with your own and with the frontend tools uploaded in the request body, and reports a collision when an MCP tool name clashes with another source. Keep the instance at module scope so connections pool across requests, and close it when the response finishes.
+type Issue = { title: string; url: string };
+type McpResult = {
+  content: { type: string; text?: string }[];
+  structuredContent?: Issue;
+  isError?: boolean;
+};
 
-```ts title="app/api/chat/route.ts"
-import { AISDKToolkit } from "@assistant-ui/ai-sdk";
-import { openai } from "@ai-sdk/openai";
-import { streamText, convertToModelMessages } from "ai";
-import toolkit from "../../toolkit";
-
-const aiToolkit = new AISDKToolkit({ toolkit });
-
-export async function POST(req: Request) {
-  const { messages, tools } = await req.json();
-
-  const result = streamText({
-    model: openai("gpt-5.6-luna"),
-    messages: await convertToModelMessages(messages),
-    tools: await aiToolkit.tools({ frontend: tools }),
-    onFinish: async () => {
-      await aiToolkit.close();
-    },
-  });
-
-  return result.toUIMessageStreamResponse();
-}
-```
-
-`close()` settles every client, so a connect or close failure surfaces as one error, or as an `AggregateError` when several fail.
-
-## Manual MCP client
-
-Without a generative toolkit, drive the AI SDK client yourself. `mcpClient.tools()` returns an object shaped exactly like the `tools` argument of `streamText`.
-
-```ts title="app/api/chat/route.ts"
-import { createMCPClient } from "@ai-sdk/mcp";
-import { openai } from "@ai-sdk/openai";
-import { streamText, convertToModelMessages } from "ai";
-
-export const maxDuration = 60;
-
-export async function POST(req: Request) {
-  const { messages } = await req.json();
-
-  const mcpClient = await createMCPClient({
-    transport: {
-      type: "http",
-      url: process.env.MCP_SERVER_URL!,
-      headers: { Authorization: `Bearer ${process.env.MCP_TOKEN}` },
-    },
-  });
-
-  const tools = await mcpClient.tools();
-
-  const result = streamText({
-    model: openai("gpt-5.6-luna"),
-    messages: await convertToModelMessages(messages),
-    tools,
-    onFinish: async () => {
-      await mcpClient.close();
-    },
-  });
-
-  return result.toUIMessageStreamResponse();
-}
-```
-
-HTTP is the production transport, SSE is the legacy streaming one, and stdio spawns a local process with `StdioClientTransport` from `@modelcontextprotocol/sdk/client/stdio.js`. `onFinish` is the right place to close: it fires after the stream completes, so the connection stays open while the model is still calling tools.
-
-Combine servers by spreading their tool maps, and close each one. If two servers publish the same name the later spread wins, so rename or prefix.
-
-```ts
-const tools = {
-  ...(await githubClient.tools()),
-  ...(await filesClient.tools()),
+export const IssueCard: ToolCallMessagePartComponent<
+  { repo: string; number: number },
+  McpResult
+> = ({ args, result }) => {
+  if (!result) return <p>Loading issue {args.number}</p>;
+  if (result.isError) return <p>{result.content[0]?.text ?? "Failed"}</p>;
+  const issue = result.structuredContent;
+  return issue ? (
+    <a href={issue.url}>{issue.title}</a>
+  ) : (
+    <p>{result.content[0]?.text}</p>
+  );
 };
 ```
 
-## Rendering MCP tool calls
+`structuredContent` is present only if the server sends it. Otherwise parse the text parts of `content`.
 
-With no setup, `ToolFallback` renders the call name, arguments, and result. To customize one tool, add an entry whose key matches the published tool name and whose executor is `externalTool()`, so the compiler keeps only the renderer.
+## Choose, rename and gate tools
 
-```tsx title="app/toolkit.tsx"
-"use generative";
+| Option next to `server` | Effect |
+| --- | --- |
+| `prefix` | Put in front of every tool name as is, so include the separator |
+| `disabled` | Skips the server. No connection is opened |
+| `tools: { delete_repo: { disabled: true } }` | Hides single tools. Keys are the original names, without the prefix |
 
-import { defineMcpToolkit, defineToolkit, externalTool } from "@assistant-ui/react";
+`tools` is a deny list, so a tool that the server adds later reaches the model. For anything with side effects, require approval by name or by pattern:
 
-type Args = { repo: string; number: number };
-type Result = { title: string; state: string; url: string };
+```ts title="lib/mcp-approval.ts"
+import type { ToolApprovalConfiguration, ToolSet } from "ai";
 
-export default defineToolkit({
-  ...defineMcpToolkit({
-    github: { type: "http", url: "https://mcp.example.com/mcp" },
-  }),
-  github_get_issue: {
-    execute: externalTool(),
-    render: ({ args, result }: { args: Args; result?: Result }) => (
-      <div>
-        <span>
-          {args.repo}#{args.number}
-        </span>
-        {result && <a href={result.url}>{result.title} ({result.state})</a>}
-      </div>
-    ),
-  },
-});
+const readOnly = new Set(["github_get_issue", "github_search_issues"]);
+
+export const toolApproval: ToolApprovalConfiguration<ToolSet, unknown> = ({
+  toolCall,
+}) =>
+  toolCall.toolName.startsWith("github_") && !readOnly.has(toolCall.toolName)
+    ? "user-approval"
+    : "not-applicable";
 ```
 
-Register the toolkit once with `const config = AuiConfig({ tools: Tools({ toolkit }) })` and `config={config}` on the provider.
+Pass it to `streamText` as `toolApproval`, and set the client predicate from [human-in-loop.md](./human-in-loop.md). A tool with its own renderer, such as `IssueCard`, must then also draw the open request.
 
-## Approval before an MCP tool runs
+The names in one request must be unique. `aiToolkit.tools()` throws when two servers expose the same name, or when an MCP name matches a toolkit, provider or uploaded tool. A `prefix` per server avoids both.
 
-MCP tools execute on the server, so approval is a server-side gate, not a human tool. Gate the call with the AI SDK v7 `toolApproval` option keyed by the model-visible name, and let the client post the decision back.
+For per-user tokens or feature flags, call `defineMcpToolkit` inside the handler, after your auth check, instead of at module scope.
 
-```ts title="app/api/chat/route.ts"
-const result = streamText({
-  model: openai("gpt-5.6-luna"),
-  messages: await convertToModelMessages(messages),
-  tools: await aiToolkit.tools({ frontend: tools }),
-  toolApproval: { github_delete_repository: "user-approval" },
-});
-```
+## Connection lifetime
 
-```tsx
-import { lastAssistantMessageIsCompleteWithApprovalResponses } from "ai";
+- **Per request**, as above: works everywhere, including serverless. Each request connects and lists tools again.
+- **Shared**: create the `AISDKToolkit` at module scope and never close it. Connections are reused, which suits a long-lived Node server with the same credentials for everyone. A connection that drops later is not replaced: `tools()` keeps throwing `failed to list tools` until you call `close()`, so catch that error, close, and retry once.
 
-const runtime = useChatRuntime({
-  sendAutomaticallyWhen: lastAssistantMessageIsCompleteWithApprovalResponses,
-});
-```
+## Without a toolkit
 
-The renderer, custom or the default `ToolFallback`, then receives `approval` and `respondToApproval` like any other backend tool; see [human-in-loop.md](./human-in-loop.md).
+If the route builds its AI SDK tools by hand, install `@ai-sdk/mcp` and use `createMCPClient({ transport })` directly. Merge `await client.tools()` into the one tool set after `frontendTools(tools ?? {})`, and close the client in the same three callbacks. Nothing reports name collisions there: the later spread wins.
 
-## Notes
+## Gotchas
 
-- Server side only. The MCP client uses Node APIs, so never instantiate it in client code.
-- A fresh client per request keeps connection state simple. If you pool clients yourself, the connection must still be alive when `streamText` runs.
-- MCP servers can also ship UI resources; see [mcp-apps.md](./mcp-apps.md).
+| Symptom | Cause and fix |
+| --- | --- |
+| `MCP toolkit entry "x" failed to connect` | Wrong URL, transport or credentials. The cause follows in the message |
+| `MCP tool name collision` or `conflicts with toolkit tool` | Add a `prefix` |
+| `stdio MCP transport requires a runtime that can spawn a subprocess` | The route runs on edge or a worker. Use an HTTP server |
+| Your renderer does not appear | The key lacks the `prefix` |
+| `result.title` is `undefined` | Read `result.structuredContent` or `result.content` |
+| A failed call looks successful | MCP reports tool errors as `result.isError`; the `isError` prop stays false |
+
+Tool descriptions and results from an MCP server are untrusted text that the model reads. Connect only servers you trust, and never build a `stdio` command from user input.

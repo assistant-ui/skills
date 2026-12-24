@@ -1,46 +1,57 @@
 ---
 name: thread-list
-description: "Builds and customizes multiple conversation lists in assistant-ui with the runtime connected ThreadList and ThreadListSidebar elements, ThreadListPrimitive, ThreadListItemPrimitive, ThreadListItemMorePrimitive, useAui, useAuiState, and threads.selectionChanged. Use when adding a conversation sidebar, switching, archiving, renaming, deleting, searching, grouping, paginating, or persisting threads, or when thread state is stale after authentication. Covers AssistantCloud, RemoteThreadListRuntime, and ExternalStoreThreadListAdapter. Use runtime for the active conversation runtime, cloud for managed authentication and persistence, and elements for registry installation and styling."
+description: "Adds several conversations to an assistant-ui chat: a sidebar, new, switch, rename, archive, delete, titles, search, paging, and saving threads in your own database or store. Use when installing or customizing ThreadList, building one from ThreadListPrimitive, writing a RemoteThreadListAdapter for useRemoteThreadListRuntime or an ExternalStoreThreadListAdapter, syncing the open thread with the URL, or when messages load into the wrong thread. For managed storage use cloud; for the runtime of a single conversation use runtime."
 license: MIT
 ---
 
-# assistant-ui Thread List
+# Thread list
 
-**Always consult [assistant-ui.com/llms.txt](https://www.assistant-ui.com/llms.txt) for the latest API.**
+A thread is one conversation. Without further setup a runtime holds one thread in memory, and a reload starts over. A thread list keeps many, switches between them and saves them where you decide.
 
-A runtime starts with one in memory conversation. Add a thread list only when people need to create, select, and manage multiple conversations. Choose the managed cloud path, a backend adapter, or an external store before choosing the UI.
+Written for the 0.16 release line. If the project has other versions installed, trust the types in its node_modules, then the docs: add .mdx to any docs URL for Markdown, or start at [llms.txt](https://www.assistant-ui.com/llms.txt).
 
-## References
+## Decide where threads are kept
 
-- [./references/management.md](./references/management.md) -- CRUD, initialization, refresh, pagination, metadata, and identifiers
-- [./references/custom-ui.md](./references/custom-ui.md) -- every thread list primitive, custom layouts, search, grouping, and the installed element composition
-- [./references/remote-adapter.md](./references/remote-adapter.md) -- remote adapter contract, history adapters, store entries, authentication reload, and external stores
+| Storage | Use | You write |
+| --- | --- | --- |
+| Your own database | `useRemoteThreadListRuntime` with a `RemoteThreadListAdapter` | The adapter and its API routes, see [remote-adapter](./references/remote-adapter.md) |
+| Assistant Cloud | `useChatRuntime({ cloud })` or `useLocalRuntime(adapter, { cloud })` | Nothing, see [cloud](../cloud/SKILL.md) |
+| Your own store, with `useExternalStoreRuntime` | `adapters: { threadList }` | An `ExternalStoreThreadListAdapter`, see [remote-adapter](./references/remote-adapter.md#threads-in-your-own-store) |
+| The browser, for a prototype | `createLocalStorageAdapter` | A storage wrapper, see [remote-adapter](./references/remote-adapter.md#in-the-browser) |
+| A framework server that has sessions of its own | The options of that framework's runtime | See [setup](../setup/SKILL.md) |
 
-## Quick Start
+Choose the storage first. The user interface is the same for all of them.
 
-Install the runtime connected list with `npx assistant-ui@latest add thread-list`. It creates `components/assistant-ui/elements/thread-list.aui.tsx`. Pass an `AssistantCloud` instance to `useChatRuntime` for managed threads, then render the list and active thread beneath the provider.
+## Main setup
 
-```tsx
+```bash
+npx shadcn@latest add @assistant-ui/thread @assistant-ui/thread-list
+```
+
+The command needs the `@assistant-ui` entry in `components.json`, or a Base UI project gets the Radix version; see [elements](../elements/SKILL.md#install).
+
+```tsx title="app/assistant.tsx"
 "use client";
 
-import { AssistantRuntimeProvider } from "@assistant-ui/react";
+import {
+  AssistantRuntimeProvider,
+  useRemoteThreadListRuntime,
+} from "@assistant-ui/react";
 import { useChatRuntime } from "@assistant-ui/ai-sdk";
-import { AssistantCloud } from "assistant-cloud";
 import { Thread } from "@/components/assistant-ui/elements/thread.aui";
 import { ThreadList } from "@/components/assistant-ui/elements/thread-list.aui";
+import { threadListAdapter } from "@/lib/thread-list-adapter";
 
-const cloud = new AssistantCloud({
-  baseUrl: process.env.NEXT_PUBLIC_ASSISTANT_BASE_URL,
-  anonymous: true,
-});
-
-export function Chat() {
-  const runtime = useChatRuntime({ cloud });
+export function Assistant() {
+  const runtime = useRemoteThreadListRuntime({
+    adapter: threadListAdapter,
+    runtimeHook: () => useChatRuntime(),
+  });
 
   return (
     <AssistantRuntimeProvider runtime={runtime}>
       <div className="flex h-dvh">
-        <aside className="w-72 border-e p-2">
+        <aside className="w-72 overflow-y-auto border-e p-2">
           <ThreadList />
         </aside>
         <main className="min-w-0 flex-1">
@@ -52,175 +63,69 @@ export function Chat() {
 }
 ```
 
-Use the full sidebar shell when the project already uses the shadcn sidebar primitives. `ThreadListSidebar` renders the runtime connected thread list itself, so do not also mount `ThreadList` inside it.
+`runtimeHook` runs once for every thread the user opens, inside that thread. Any runtime hook works there, for example `() => useLocalRuntime(adapter)`. The adapter is in [remote-adapter](./references/remote-adapter.md#a-complete-adapter). With Cloud, replace both options by `useChatRuntime({ cloud })`.
 
-```tsx
-import { SidebarInset, SidebarProvider } from "@/components/ui/sidebar";
-import { Thread } from "@/components/assistant-ui/elements/thread.aui";
-import { ThreadListSidebar } from "@/components/assistant-ui/elements/threadlist-sidebar.aui";
+`ThreadList` brings search, date groups, rename, archive and delete. For an app that uses the shadcn sidebar, `npx shadcn@latest add @assistant-ui/threadlist-sidebar` installs `ThreadListSidebar`, which already contains `ThreadList` and needs a `SidebarProvider` around it. Its header and footer hold placeholder links, so edit them.
 
-export function ChatLayout() {
-  return (
-    <SidebarProvider>
-      <ThreadListSidebar />
-      <SidebarInset>
-        <Thread />
-      </SidebarInset>
-    </SidebarProvider>
-  );
-}
-```
+## Act on threads
 
-`ThreadListSidebar` still needs the `AssistantRuntimeProvider` ancestor from the first example. Its `SidebarProvider` is separate layout context.
-
-## Thread Operations
-
-Use `useAui()` for commands. Scope accessors are properties, so use `aui.threads` and `aui.threadListItem`, never `aui.threads()`. Read each state value independently with `useAuiState`. A selector may return one primitive value or a stable runtime reference, but never an object or array literal.
-
-```tsx
+```tsx title="components/thread-menu.tsx"
 import { useAui, useAuiState } from "@assistant-ui/react";
 
-export function ThreadControls({ threadId }: { threadId: string }) {
+export function ThreadMenu() {
   const aui = useAui();
-  const activeThreadId = useAuiState((s) => s.threads.mainThreadId);
-  const threadIds = useAuiState((s) => s.threads.threadIds);
-  const isLoading = useAuiState((s) => s.threads.isLoading);
+  const title = useAuiState((s) => s.threadListItem.title);
+  const isSaved = useAuiState((s) => s.threadListItem.remoteId !== undefined);
 
-  const item = aui.threads.item({ id: threadId });
+  const rename = () => {
+    const next = window.prompt("Rename", title ?? "");
+    if (next) aui.threadListItem.rename(next);
+  };
 
   return (
     <div>
-      <p>{threadIds.length} conversations</p>
-      <p>{activeThreadId === threadId ? "Current" : "Available"}</p>
-      <button disabled={isLoading} onClick={() => aui.threads.switchToNewThread()}>
-        New conversation
+      <button onClick={() => aui.threads.switchToNewThread()}>New chat</button>
+      <button disabled={!isSaved} onClick={rename}>
+        Rename
       </button>
-      <button onClick={() => item.switchTo()}>Open</button>
-      <button onClick={() => item.rename("Project planning")}>Rename</button>
-      <button onClick={() => item.archive()}>Archive</button>
-      <button onClick={() => item.delete()}>Delete</button>
+      <button disabled={!isSaved} onClick={() => aui.threadListItem.delete()}>
+        Delete
+      </button>
     </div>
   );
 }
 ```
 
-Inside a thread item primitive, `s.threadListItem` is the item in scope. Select fields individually, not the whole state object, when a row only needs one value.
+`aui.threadListItem` is the open thread, or the row's thread when the component renders inside a list row. Reach any other one with `aui.threads.item({ id })`.
 
-```tsx
-import { useAuiState } from "@assistant-ui/react";
+## Rules
 
-export function ThreadRunningBadge() {
-  const isRunning = useAuiState((s) => s.threadListItem.isRunning);
-  return isRunning ? <span>Working</span> : null;
-}
-```
+1. **A new thread is not stored until its first message.** Until then its `status` is `"new"`, `remoteId` is `undefined`, and it cannot be renamed, archived or deleted.
+2. **`id` is for the interface, `remoteId` for your backend.** A thread started in this session keeps its generated `id` even after it is saved. Put `remoteId` in URLs and requests, and compare `id` with `s.threads.mainThreadId`.
+3. **Render rows from `threadIds`, not from `threadItems`.** `threadItems` also contains the unsent draft and the archived threads. `ThreadListPrimitive.Items` handles this for you.
+4. **The adapter stores the list, not the messages.** With `useRemoteThreadListRuntime`, messages are saved by the history adapter that `unstable_useAdapters` returns. Pass one, or old threads open empty.
+5. **Keep the adapter object stable.** Create it at module scope or in `useMemo`. A new object counts as a different backend and reloads the list.
 
-## Compose a Custom List
+## Gotchas
 
-Start from the three primitive namespaces when the installed element's date grouping, search, or visual treatment does not match the product. `Items` supplies the current item scope and its children render function replaces the deprecated `components` prop.
+| Symptom | Cause and fix |
+| --- | --- |
+| Old threads are listed but open empty | No history adapter for the thread, or one that answers `load` with an empty list. See [saving messages](./references/remote-adapter.md#a-complete-adapter). |
+| The first message is missing after a reload | It was written before the thread existed. Await `aui.threadListItem.initialize()` and use the `remoteId` it returns. |
+| Titles are gone after a reload | `generateTitle` returned a title without storing it. The runtime shows it but does not call `rename`. |
+| The list is empty after sign-in | `list()` ran before the user was known. Call `aui.threads.reload()` once they are, see [management](./references/management.md#reload). |
+| Opening an archived thread moves it back to the regular list | Switching unarchives by default. Pass `{ unarchive: false }`. |
+| Messages appear in the wrong thread with an external store | `threadId` in the adapter and the `messages` you pass come from different state. Read both from one place. |
+| A rename or delete seems to do nothing | The call failed. Actions log the error and roll back; the console has the reason. |
 
-```tsx
-import {
-  ThreadListItemMorePrimitive,
-  ThreadListItemPrimitive,
-  ThreadListPrimitive,
-} from "@assistant-ui/react";
+## References
 
-export function CustomThreadList() {
-  return (
-    <ThreadListPrimitive.Root className="flex flex-col gap-1">
-      <ThreadListPrimitive.New>New conversation</ThreadListPrimitive.New>
-      <ThreadListPrimitive.Items>
-        {({ threadListItem }) => (
-          <ThreadListItemPrimitive.Root data-thread-id={threadListItem.id}>
-            <ThreadListItemPrimitive.Trigger className="flex-1 text-left">
-              <ThreadListItemPrimitive.Title fallback="New conversation" />
-            </ThreadListItemPrimitive.Trigger>
-            <ThreadListItemMorePrimitive.Root sharedFocusGroup>
-              <ThreadListItemMorePrimitive.Trigger>
-                More
-              </ThreadListItemMorePrimitive.Trigger>
-              <ThreadListItemMorePrimitive.Content>
-                <ThreadListItemPrimitive.Archive asChild>
-                  <ThreadListItemMorePrimitive.Item>
-                    Archive
-                  </ThreadListItemMorePrimitive.Item>
-                </ThreadListItemPrimitive.Archive>
-                <ThreadListItemMorePrimitive.Separator />
-                <ThreadListItemPrimitive.Delete asChild>
-                  <ThreadListItemMorePrimitive.Item>
-                    Delete
-                  </ThreadListItemMorePrimitive.Item>
-                </ThreadListItemPrimitive.Delete>
-              </ThreadListItemMorePrimitive.Content>
-            </ThreadListItemMorePrimitive.Root>
-          </ThreadListItemPrimitive.Root>
-        )}
-      </ThreadListPrimitive.Items>
-    </ThreadListPrimitive.Root>
-  );
-}
-```
+- [remote-adapter](./references/remote-adapter.md): saving threads and messages in your database, the browser or your own store.
+- [management](./references/management.md): state, titles, paging, reloading, custom fields such as pins, and syncing the URL.
+- [custom-ui](./references/custom-ui.md): build the list from primitives, with your own search, groups and rows.
 
-See [custom UI](./references/custom-ui.md) for archived rows, load more, custom search, grouping, keyboard behavior, and the complete part reference.
+## Related skills
 
-## Choose a Multi Conversation Path
-
-| Path | Use it when | Thread metadata lives in |
-| --- | --- | --- |
-| `AssistantCloud` | You want managed authentication, persistence, synchronization, and titles | assistant-cloud |
-| `useRemoteThreadListRuntime` with `RemoteThreadListAdapter` | A LocalRuntime based runtime uses the application's database | Your backend |
-| `ExternalStoreThreadListAdapter` | An ExternalStoreRuntime already owns messages and selection | Your state store |
-
-The cloud quick start above is the managed path. The remote and external store paths have different ownership and lifecycle requirements. Follow [remote adapter](./references/remote-adapter.md) instead of mixing their APIs.
-
-## Observe Selection
-
-`threads.selectionChanged` replaces the old per item switch events. It runs for every selection change and supplies both IDs. It does not run for the initial selection on mount.
-
-```tsx
-import { useAuiEvent } from "@assistant-ui/react";
-
-export function SelectionTelemetry() {
-  useAuiEvent(
-    "threads.selectionChanged",
-    ({ threadId, previousThreadId }) => {
-      recordThreadSelection({ threadId, previousThreadId });
-    },
-  );
-  return null;
-}
-```
-
-When this listener is inside an item row, compare `threadId` to `s.threadListItem.id` if it should react only when that row becomes current.
-
-## Common Gotchas
-
-**The list renders but no conversations persist**
-
-- A default runtime is one in memory thread. Pass `cloud`, use a `RemoteThreadListAdapter`, or provide an `ExternalStoreThreadListAdapter`.
-- A remote adapter manages metadata only. Add a history adapter or another message persistence layer for each conversation's messages.
-
-**A thread switch uses stale messages**
-
-- On a `RemoteThreadList` store entry, wrap the thread factory in `withKey(id, ...)` so a history adapter mounts for the selected ID.
-- Use `backgroundThreads` only when runs should continue after selection changes and retaining visited threads in memory is acceptable.
-
-**The sidebar has no runtime**
-
-- `ThreadList` and `ThreadListSidebar` need an `AssistantRuntimeProvider` ancestor.
-- `ThreadListSidebar` also needs the shadcn `SidebarProvider` because it is a sidebar shell, not a runtime provider.
-
-**Rows re render on every unrelated store change**
-
-- Replace selectors that return object or array literals with separate `useAuiState` calls. Returning `s.threads.threadIds` directly is safe because it is a runtime supplied stable reference.
-
-**The switch handler stopped firing after an upgrade**
-
-- Subscribe to `threads.selectionChanged` and use `previousThreadId`. The retired `threadListItem.switchedTo` and `threadListItem.switchedAway` events are not the current integration point.
-
-## Related Skills
-
-- [runtime](../runtime/SKILL.md) -- choose and configure the runtime that owns the active conversation
-- [cloud](../cloud/SKILL.md) -- configure AssistantCloud authentication, persistence, and managed threads
-- [elements](../elements/SKILL.md) -- install, style, and customize the runtime connected registry components
+- [runtime](../runtime/SKILL.md): the runtime of each conversation and the state hooks.
+- [cloud](../cloud/SKILL.md): managed threads, sign-in and titles.
+- [elements](../elements/SKILL.md): install and restyle the ready-made list and sidebar.
