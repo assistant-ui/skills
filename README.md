@@ -14,6 +14,12 @@ Add a single skill with `--skill`:
 npx skills add assistant-ui/skills --skill tools
 ```
 
+In Antigravity, install them as a plugin:
+
+```bash
+agy plugin install https://github.com/assistant-ui/skills/tree/main/assistant-ui
+```
+
 `npx assistant-ui@latest create` offers to install them with a new project, and `npx assistant-ui@latest agent "add a chat sidebar"` starts Claude Code with them loaded.
 
 ## Skills
