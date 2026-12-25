@@ -72,6 +72,7 @@ export const model = local.chat("gpt-oss:20b");
 | [OpenRouter](https://openrouter.ai/) | `https://openrouter.ai/api/v1` | `apiKey` | Many models on one bill. Model ids look like `anthropic/claude-sonnet-5` |
 | [Portkey](https://portkey.ai/) | `https://api.portkey.ai/v1` | Header `x-portkey-api-key`, plus `x-portkey-virtual-key` or `x-portkey-config`. Set `apiKey` to any text | Fallback and caching rules kept outside the code |
 | [LiteLLM Proxy](https://docs.litellm.ai/docs/simple_proxy) | Your own server | `apiKey`, a virtual key | Self-hosting, or a key and budget per customer |
+| [Bifrost](https://docs.getbifrost.ai/) | Your own server, `http://<host>:8080/openai` | `apiKey`, a virtual key. With gateway auth on, send `Authorization: Basic <gateway credentials>` and `x-bf-vk: <virtual key>` as headers instead | An open source Go gateway with failover, and budgets and rate limits per key |
 
 Pass extra headers with `headers` in `createOpenAI`. A gateway key can spend money, so it belongs in the route, never in the page. To record requests rather than route them, see [observability](../../observability/SKILL.md).
 
