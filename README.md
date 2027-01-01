@@ -71,6 +71,20 @@ A block that shows old code on purpose starts with `// Before` and is skipped.
 
 The [assistant-ui](https://github.com/assistant-ui/assistant-ui) repository pins a commit of this one for the docs site and for `assistant-ui agent`. Move that pin after a change here lands.
 
+## ChatGPT and Codex
+
+The same `assistant-ui/` plugin directory carries a Codex manifest (`assistant-ui/.codex-plugin/plugin.json`), so ChatGPT and Codex read the skills that Claude Code reads. The plugin is skills only: it declares no MCP server, because ChatGPT limits any plugin that does to the desktop app.
+
+A workspace admin can import it from GitHub under **Admin > Plugins > Add > Import marketplace** with this repository as the Source and an empty Path. The marketplace file is `.agents/plugins/marketplace.json`.
+
+To submit it to the ChatGPT plugin directory, zip the plugin directory's contents and upload the file at [platform.openai.com/plugins](https://platform.openai.com/plugins):
+
+```bash
+cd assistant-ui && zip -r ../assistant-ui-plugin.zip . -x '*.DS_Store'
+```
+
+Publishing needs an organization owner, or a member with Apps Management Write, on a verified developer identity. A change to the manifest or a skill needs a new ZIP and a new review.
+
 ## Links
 
 - [Documentation](https://www.assistant-ui.com/docs)
