@@ -84,7 +84,6 @@ export async function POST(request: Request) {
       output_modalities: ["audio"],
       audio: {
         input: {
-          transcription: { model: "gpt-4o-mini-transcribe" },
           turn_detection: {
             type: "server_vad",
             create_response: true,
@@ -110,7 +109,7 @@ export async function POST(request: Request) {
 }
 ```
 
-Without `transcription` in the session, the user's side never appears in the thread. Request limits for this route are in the [OpenAI Realtime guide](https://www.assistant-ui.com/docs/guides/openai-realtime).
+The session leaves out input `transcription`, so the user's side doesn't appear in the thread: OpenAI documents no model for it that works over WebRTC with `server_vad` after `gpt-4o-mini-transcribe` shuts down on February 26, 2027. The assistant's side still does. Request limits for this route are in the [OpenAI Realtime guide](https://www.assistant-ui.com/docs/guides/openai-realtime).
 
 ## Gemini Live
 
