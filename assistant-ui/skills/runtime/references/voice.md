@@ -84,6 +84,7 @@ export async function POST(request: Request) {
       output_modalities: ["audio"],
       audio: {
         input: {
+          // Shuts down on February 26, 2027: leave this line out from then on.
           transcription: { model: "gpt-4o-mini-transcribe" },
           turn_detection: {
             type: "server_vad",
@@ -110,7 +111,7 @@ export async function POST(request: Request) {
 }
 ```
 
-Without `transcription` in the session, the user's side never appears in the thread. Request limits for this route are in the [OpenAI Realtime guide](https://www.assistant-ui.com/docs/guides/openai-realtime).
+Without `transcription` in the session, the user's side never appears in the thread. OpenAI shuts down `gpt-4o-mini-transcribe` on February 26, 2027, and its documentation names no replacement that works over WebRTC with `server_vad` yet. Request limits for this route are in the [OpenAI Realtime guide](https://www.assistant-ui.com/docs/guides/openai-realtime).
 
 ## Gemini Live
 
